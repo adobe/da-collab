@@ -4579,6 +4579,76 @@ describe('Collab Test Suite', () => {
       });
     }
 
+    // The Helix source bus stores HTML in its own serialization (indentation,
+    // `&#x26;` instead of `&amp;`), so a load must not be mistaken for an edit.
+    const helixFormatted = `<body>
+  <header></header>
+  <main>
+    <div>
+      <p>Mining &#x26; sensing R&#x26;D</p>
+    </div>
+  </main>
+  <footer></footer>
+</body>
+`;
+
+    function recordHelixWrites() {
+      const writes = [];
+      globalThis.fetch = async (_url, opts) => {
+        if (opts.method === 'POST') {
+          writes.push(opts.body);
+          return new Response(null, { status: 201, headers: { etag: '"saved"' } });
+        }
+        return new Response(helixFormatted, { headers: { etag: '"old"' } });
+      };
+      return writes;
+    }
+
+    it('a fresh Helix room does not save content that only differs in backend serialization', async () => {
+      const { ydoc, conn } = makeDoc('fresh-noop-save');
+      const writes = recordHelixWrites();
+
+      await persistence.bindState(ydoc.name, ydoc, conn, makeStorage());
+      await ydoc.flushSave();
+
+      assert.deepStrictEqual(writes, [], 'Opening an unchanged document must not create a new version');
+      assert(doc2aem(ydoc).includes('Mining &amp; sensing R&amp;D'));
+    });
+
+    it('a Helix reconnect restores worker state after its own save was reformatted by the backend', async () => {
+      const { ydoc, conn } = makeDoc('reconnect-noop-save');
+      aem2doc(helixFormatted, ydoc);
+      const storage = makeStorage({
+        doc: ydoc.name,
+        docstore: Y.encodeStateAsUpdate(ydoc),
+        lastsync: doc2aem(ydoc),
+      });
+      const writes = recordHelixWrites();
+      const restoring = [];
+
+      await persistence.bindState(ydoc.name, ydoc, conn, storage, {
+        waitUntil: (promise) => restoring.push(promise),
+      });
+      await ydoc.flushSave();
+
+      assert.deepStrictEqual(restoring, [], 'The saved anchor must match the reformatted backend content');
+      assert.deepStrictEqual(writes, [], 'Reconnecting to an unchanged document must not create a new version');
+    });
+
+    it('a Helix room still saves a real edit after loading reformatted backend content', async () => {
+      const { ydoc, conn } = makeDoc('real-edit-after-noop');
+      const writes = recordHelixWrites();
+
+      await persistence.bindState(ydoc.name, ydoc, conn, makeStorage());
+      const [text] = ydoc.getXmlFragment('prosemirror').createTreeWalker((n) => n instanceof Y.XmlText);
+      text.insert(0, 'Edited ');
+      ydoc.hasClientChanged = true;
+      await ydoc.flushSave();
+
+      assert.equal(writes.length, 1);
+      assert(writes[0].includes('Edited'));
+    });
+
     it('Helix reconnect preserves pending drafts when their stored anchor still matches', async () => {
       const { ydoc, conn } = makeDoc('reconnect-valid-anchor');
       aem2doc('<main><div><p>The unchanged backend version behind a pending draft</p></div></main>', ydoc);
