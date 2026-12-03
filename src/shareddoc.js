@@ -391,6 +391,37 @@ export const storeState = async (docName, state, storage, chunkSize = MAX_STORAG
   await storage.put(serialized);
 };
 
+/**
+ * Advance the restore anchor after a successful Helix save. The anchor vouches
+ * for the stored snapshot, so a snapshot containing the saved changes must be
+ * durable first; otherwise a reconnect could restore and re-save older content.
+ * Storage failures never fail the save itself: the backend already committed it.
+ * @param {WSSharedDoc} ydoc - the saved document
+ * @param {string} docName - the name of the document
+ */
+const anchorHelixSave = async (ydoc, docName) => {
+  const { storage } = ydoc;
+  if (!storage) {
+    return;
+  }
+  const anchor = ydoc.etagUnverified ? undefined : helixAnchor(ydoc.etag);
+  if (anchor) {
+    try {
+      await storeState(docName, Y.encodeStateAsUpdate(ydoc), storage);
+      await safePutLastsync(storage, anchor, docName, 'after Helix save');
+      return;
+    } catch (err) {
+      logError(err, '[docroom] Failed to store state after Helix save', docName, err);
+    }
+  }
+  // Without a durable snapshot and revision the next load must reload from the backend.
+  try {
+    await storage.delete('lastsync');
+  } catch (err) {
+    logError(err, '[docroom] Failed to clear lastsync after Helix save', docName, err);
+  }
+};
+
 export const showError = (ydoc, err) => {
   try {
     const em = ydoc.getMap('error');
@@ -822,13 +853,10 @@ export const persistence = {
         // Record what we just PUT so that on DO restart we can tell whether
         // CF storage is ahead of da-admin (safe to use) vs. da-admin was
         // externally modified (must use da-admin).
-        if (!isHelix) {
-          await safePutLastsync(ydoc.storage, content, docName, 'after da-admin PUT');
-        } else if (!ydoc.etagUnverified && ydoc.etag) {
-          await safePutLastsync(ydoc.storage, helixAnchor(ydoc.etag), docName, 'after Helix save');
+        if (isHelix) {
+          await anchorHelixSave(ydoc, docName);
         } else {
-          // Without a revision the next load cannot prove the backend is unchanged.
-          await ydoc.storage?.delete?.('lastsync');
+          await safePutLastsync(ydoc.storage, content, docName, 'after da-admin PUT');
         }
         return content;
       }

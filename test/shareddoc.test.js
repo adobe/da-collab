@@ -4647,6 +4647,83 @@ describe('Collab Test Suite', () => {
       assert(doc2aem(reconnected).includes('Edited Mining'));
     });
 
+    it('a Helix reconnect does not restore a snapshot older than the saved revision', async () => {
+      const backend = { content: helixFormatted, etag: '"old"' };
+      const writes = recordHelixWrites(backend);
+      const storage = makeStorage();
+      const put = storage.put.bind(storage);
+      let failSnapshots = false;
+      storage.put = async (d, value) => {
+        if (failSnapshots && typeof d === 'object' && 'doc' in d) {
+          throw new Error('storage unavailable');
+        }
+        return put(d, value);
+      };
+      const savedError = console.error;
+      console.error = () => {};
+      try {
+        const { ydoc, conn, docs } = makeDoc('reconnect-stale-snapshot');
+        await persistence.bindState(ydoc.name, ydoc, conn, storage);
+        failSnapshots = true;
+        const [text] = ydoc.getXmlFragment('prosemirror').createTreeWalker((n) => n instanceof Y.XmlText);
+        text.insert(0, 'Edited ');
+        ydoc.hasClientChanged = true;
+        await ydoc.flushSave();
+        closeRoom(ydoc, docs);
+        failSnapshots = false;
+        backend.content = helixFormatted.replace('Mining', 'Edited Mining');
+        backend.etag = '"saved"';
+
+        const { ydoc: reconnected, conn: newConn } = makeDoc('reconnect-stale-snapshot');
+        const restoring = [];
+        await persistence.bindState(reconnected.name, reconnected, newConn, storage, {
+          waitUntil: (promise) => restoring.push(promise),
+        });
+        await Promise.all(restoring);
+        await reconnected.flushSave();
+
+        assert.equal(restoring.length, 1, 'A stale snapshot must not be trusted');
+        assert.equal(writes.length, 1, 'The older snapshot must not be saved over the new revision');
+        assert(doc2aem(reconnected).includes('Edited Mining'));
+      } finally {
+        console.error = savedError;
+      }
+    });
+
+    it('a committed Helix save without ETag is acknowledged even if anchor cleanup fails', async () => {
+      const { ydoc, conn } = makeDoc('save-cleanup-failure');
+      const storage = makeStorage();
+      storage.delete = async () => {
+        throw new Error('storage unavailable');
+      };
+      const writes = [];
+      globalThis.fetch = async (_url, opts) => {
+        if (opts.method === 'POST') {
+          writes.push(opts.body);
+          return new Response(null, { status: 201 });
+        }
+        return new Response(helixFormatted, { headers: { etag: '"old"' } });
+      };
+      const savedError = console.error;
+      const savedWarn = console.warn;
+      console.error = () => {};
+      console.warn = () => {};
+      try {
+        await persistence.bindState(ydoc.name, ydoc, conn, storage);
+        const [text] = ydoc.getXmlFragment('prosemirror').createTreeWalker((n) => n instanceof Y.XmlText);
+        text.insert(0, 'Edited ');
+        ydoc.hasClientChanged = true;
+
+        await ydoc.flushSave();
+
+        assert.equal(writes.length, 1);
+        assert.equal(ydoc.lastSaveError, null);
+      } finally {
+        console.error = savedError;
+        console.warn = savedWarn;
+      }
+    });
+
     it('a Helix reconnect does not restore a draft over an external edit hidden by normalization', async () => {
       const link = (attrs) => `<body><header></header><main><div><p><a href="https://example.com/"${attrs}>Example</a></p></div></main><footer></footer></body>`;
       const { ydoc, conn } = makeDoc('reconnect-hidden-external-edit');
