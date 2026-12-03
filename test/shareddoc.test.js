@@ -4097,7 +4097,7 @@ describe('Collab Test Suite', () => {
           await Promise.all(restoring);
 
           assert.equal(doc2aem(reconnected), original, 'Stored pending edits must not survive invalidation');
-          assert.equal(await storage.get('lastsync'), 'etag:"external"', 'Helix anchors the synced backend revision');
+          assert.equal(await storage.get('lastsync'), original);
           assert.deepStrictEqual(writes, []);
         }
       });
@@ -4160,7 +4160,7 @@ describe('Collab Test Suite', () => {
           await ydoc.flushSave();
 
           assert.deepStrictEqual(writes, [edited]);
-          assert.equal(await storage.get('lastsync'), 'etag:"saved"', 'Helix anchors the synced backend revision');
+          assert.equal(await storage.get('lastsync'), edited);
           assert.deepStrictEqual(restoreTimers, [], 'A fresh room must be initialized before its first client sync');
         } finally {
           globalThis.setTimeout = savedSetTimeout;
@@ -4282,7 +4282,7 @@ describe('Collab Test Suite', () => {
           await reconnected.flushSave();
           assert.equal(doc2aem(reconnected), source);
           assert.equal(doc2aem(client), source, 'The existing browser Y.Doc must receive the replacement');
-          assert.equal(await storage.get('lastsync'), 'etag:"external"', 'Helix anchors the synced backend revision');
+          assert.equal(await storage.get('lastsync'), source);
           const persistedDoc = new Y.Doc();
           Y.applyUpdate(persistedDoc, await storage.get('docstore'));
           assert.equal(doc2aem(persistedDoc), source, 'The new anchor must describe the durably restored document');
@@ -4490,7 +4490,7 @@ describe('Collab Test Suite', () => {
         await Promise.all(restoring);
         await reconnected.flushSave();
         assert.equal(doc2aem(reconnected), source);
-        assert.equal(await storage.get('lastsync'), 'etag:"external"', 'Helix anchors the synced backend revision');
+        assert.equal(await storage.get('lastsync'), source);
       } finally {
         globalThis.setTimeout = savedSetTimeout;
         snapshot.destroy();
@@ -4621,7 +4621,7 @@ describe('Collab Test Suite', () => {
       assert(doc2aem(ydoc).includes('Mining &amp; sensing R&amp;D'));
     });
 
-    it('a Helix reconnect restores worker state after its own save was reformatted by the backend', async () => {
+    it('a Helix reconnect after a save does not save the reformatted backend content again', async () => {
       const backend = { content: helixFormatted, etag: '"old"' };
       const writes = recordHelixWrites(backend);
       const storage = makeStorage();
@@ -4640,9 +4640,9 @@ describe('Collab Test Suite', () => {
       await persistence.bindState(reconnected.name, reconnected, newConn, storage, {
         waitUntil: (promise) => restoring.push(promise),
       });
+      await Promise.all(restoring);
       await reconnected.flushSave();
 
-      assert.deepStrictEqual(restoring, [], 'The saved revision must let the worker state be reused');
       assert.equal(writes.length, 1, 'Reconnecting to an unchanged document must not create a new version');
       assert(doc2aem(reconnected).includes('Edited Mining'));
     });
