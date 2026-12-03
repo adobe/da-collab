@@ -4097,7 +4097,7 @@ describe('Collab Test Suite', () => {
           await Promise.all(restoring);
 
           assert.equal(doc2aem(reconnected), original, 'Stored pending edits must not survive invalidation');
-          assert.equal(await storage.get('lastsync'), original);
+          assert.equal(await storage.get('lastsync'), 'etag:"external"', 'Helix anchors the synced backend revision');
           assert.deepStrictEqual(writes, []);
         }
       });
@@ -4160,7 +4160,7 @@ describe('Collab Test Suite', () => {
           await ydoc.flushSave();
 
           assert.deepStrictEqual(writes, [edited]);
-          assert.equal(await storage.get('lastsync'), edited);
+          assert.equal(await storage.get('lastsync'), 'etag:"saved"', 'Helix anchors the synced backend revision');
           assert.deepStrictEqual(restoreTimers, [], 'A fresh room must be initialized before its first client sync');
         } finally {
           globalThis.setTimeout = savedSetTimeout;
@@ -4282,7 +4282,7 @@ describe('Collab Test Suite', () => {
           await reconnected.flushSave();
           assert.equal(doc2aem(reconnected), source);
           assert.equal(doc2aem(client), source, 'The existing browser Y.Doc must receive the replacement');
-          assert.equal(await storage.get('lastsync'), source);
+          assert.equal(await storage.get('lastsync'), 'etag:"external"', 'Helix anchors the synced backend revision');
           const persistedDoc = new Y.Doc();
           Y.applyUpdate(persistedDoc, await storage.get('docstore'));
           assert.equal(doc2aem(persistedDoc), source, 'The new anchor must describe the durably restored document');
@@ -4490,7 +4490,7 @@ describe('Collab Test Suite', () => {
         await Promise.all(restoring);
         await reconnected.flushSave();
         assert.equal(doc2aem(reconnected), source);
-        assert.equal(await storage.get('lastsync'), source);
+        assert.equal(await storage.get('lastsync'), 'etag:"external"', 'Helix anchors the synced backend revision');
       } finally {
         globalThis.setTimeout = savedSetTimeout;
         snapshot.destroy();
@@ -4592,16 +4592,22 @@ describe('Collab Test Suite', () => {
 </body>
 `;
 
-    function recordHelixWrites() {
+    function recordHelixWrites(backend = { content: helixFormatted, etag: '"old"' }) {
       const writes = [];
       globalThis.fetch = async (_url, opts) => {
         if (opts.method === 'POST') {
           writes.push(opts.body);
           return new Response(null, { status: 201, headers: { etag: '"saved"' } });
         }
-        return new Response(helixFormatted, { headers: { etag: '"old"' } });
+        return new Response(backend.content, { headers: { etag: backend.etag } });
       };
       return writes;
+    }
+
+    function closeRoom(ydoc, docs) {
+      ydoc.conns.clear();
+      ydoc.destroy();
+      docs.delete(ydoc.name);
     }
 
     it('a fresh Helix room does not save content that only differs in backend serialization', async () => {
@@ -4616,12 +4622,67 @@ describe('Collab Test Suite', () => {
     });
 
     it('a Helix reconnect restores worker state after its own save was reformatted by the backend', async () => {
-      const { ydoc, conn } = makeDoc('reconnect-noop-save');
-      aem2doc(helixFormatted, ydoc);
+      const backend = { content: helixFormatted, etag: '"old"' };
+      const writes = recordHelixWrites(backend);
+      const storage = makeStorage();
+      const { ydoc, conn, docs } = makeDoc('reconnect-noop-save');
+      await persistence.bindState(ydoc.name, ydoc, conn, storage);
+      const [text] = ydoc.getXmlFragment('prosemirror').createTreeWalker((n) => n instanceof Y.XmlText);
+      text.insert(0, 'Edited ');
+      ydoc.hasClientChanged = true;
+      await ydoc.flushSave();
+      closeRoom(ydoc, docs);
+      backend.content = helixFormatted.replace('Mining', 'Edited Mining');
+      backend.etag = '"saved"';
+
+      const { ydoc: reconnected, conn: newConn } = makeDoc('reconnect-noop-save');
+      const restoring = [];
+      await persistence.bindState(reconnected.name, reconnected, newConn, storage, {
+        waitUntil: (promise) => restoring.push(promise),
+      });
+      await reconnected.flushSave();
+
+      assert.deepStrictEqual(restoring, [], 'The saved revision must let the worker state be reused');
+      assert.equal(writes.length, 1, 'Reconnecting to an unchanged document must not create a new version');
+      assert(doc2aem(reconnected).includes('Edited Mining'));
+    });
+
+    it('a Helix reconnect does not restore a draft over an external edit hidden by normalization', async () => {
+      const link = (attrs) => `<body><header></header><main><div><p><a href="https://example.com/"${attrs}>Example</a></p></div></main><footer></footer></body>`;
+      const { ydoc, conn } = makeDoc('reconnect-hidden-external-edit');
+      aem2doc(link(''), ydoc);
+      const synced = doc2aem(ydoc);
+      const [text] = ydoc.getXmlFragment('prosemirror').createTreeWalker((n) => n instanceof Y.XmlText);
+      text.insert(0, 'Stale draft ');
       const storage = makeStorage({
         doc: ydoc.name,
         docstore: Y.encodeStateAsUpdate(ydoc),
-        lastsync: doc2aem(ydoc),
+        lastsync: synced,
+      });
+      const writes = recordHelixWrites({ content: link(' target="_blank"'), etag: '"external"' });
+      const restoring = [];
+
+      await persistence.bindState(ydoc.name, ydoc, conn, storage, {
+        waitUntil: (promise) => restoring.push(promise),
+      });
+      await Promise.all(restoring);
+      ydoc.hasClientChanged = true;
+      await ydoc.flushSave();
+
+      assert.equal(restoring.length, 1, 'An external revision must reload from the backend');
+      assert(!doc2aem(ydoc).includes('Stale draft'));
+      assert.deepStrictEqual(writes, []);
+    });
+
+    it('a Helix reconnect keeps pending drafts anchored to the raw backend content', async () => {
+      const { ydoc, conn } = makeDoc('reconnect-legacy-anchor');
+      aem2doc(helixFormatted, ydoc);
+      const [text] = ydoc.getXmlFragment('prosemirror').createTreeWalker((n) => n instanceof Y.XmlText);
+      text.insert(0, 'Pending draft ');
+      const storage = makeStorage({
+        doc: ydoc.name,
+        docstore: Y.encodeStateAsUpdate(ydoc),
+        lastsync: helixFormatted,
       });
       const writes = recordHelixWrites();
       const restoring = [];
@@ -4629,10 +4690,12 @@ describe('Collab Test Suite', () => {
       await persistence.bindState(ydoc.name, ydoc, conn, storage, {
         waitUntil: (promise) => restoring.push(promise),
       });
+      ydoc.hasClientChanged = true;
       await ydoc.flushSave();
 
-      assert.deepStrictEqual(restoring, [], 'The saved anchor must match the reformatted backend content');
-      assert.deepStrictEqual(writes, [], 'Reconnecting to an unchanged document must not create a new version');
+      assert.deepStrictEqual(restoring, [], 'A raw content anchor must still match the unchanged backend');
+      assert.equal(writes.length, 1);
+      assert(writes[0].includes('Pending draft Mining'));
     });
 
     it('a Helix room still saves a real edit after loading reformatted backend content', async () => {

@@ -183,9 +183,18 @@ export const safePutLastsync = async (storage, value, docName, context) => {
 };
 
 /**
+ * The `lastsync` anchor of a Helix document is the backend revision it was synced
+ * with. Content cannot serve as the anchor: the source bus reformats stored HTML,
+ * and normalized editor output can hide an external change (e.g. a link target).
+ * @param {string|null} etag - the verified, normalized ETag
+ */
+const helixAnchor = (etag) => (etag ? `etag:${etag}` : undefined);
+
+/**
  * Serialize backend HTML the way da-collab writes it. The Helix source bus
  * reformats stored HTML (indentation, `&#x26;` for `&amp;`), so comparing its
  * raw response with doc2aem output would turn every load into a save.
+ * Only used to detect no-op saves; restores always parse the original response.
  * Falls back to the raw content if it cannot be parsed; the restore surfaces that error.
  */
 const toCollabHtml = (html) => {
@@ -813,7 +822,14 @@ export const persistence = {
         // Record what we just PUT so that on DO restart we can tell whether
         // CF storage is ahead of da-admin (safe to use) vs. da-admin was
         // externally modified (must use da-admin).
-        await safePutLastsync(ydoc.storage, content, docName, 'after da-admin PUT');
+        if (!isHelix) {
+          await safePutLastsync(ydoc.storage, content, docName, 'after da-admin PUT');
+        } else if (!ydoc.etagUnverified && ydoc.etag) {
+          await safePutLastsync(ydoc.storage, helixAnchor(ydoc.etag), docName, 'after Helix save');
+        } else {
+          // Without a revision the next load cannot prove the backend is unchanged.
+          await ydoc.storage?.delete?.('lastsync');
+        }
         return content;
       }
     } catch (err) {
@@ -871,7 +887,10 @@ export const persistence = {
     // Get document from da-admin (throws on error including 404)
     const timingBeforeDaAdminGet = Date.now();
     const fetched = await persistence.get(docName, conn.auth, ydoc);
+    // Helix saves are compared against the normalized content so that an
+    // unchanged load is not mistaken for an edit.
     current = isHelix && docType !== 'json' && fetched ? toCollabHtml(fetched) : fetched;
+    const fetchedAnchor = isHelix && !ydoc.etagUnverified ? helixAnchor(ydoc.etag) : fetched;
     const timingDaAdminGetDuration = Date.now() - timingBeforeDaAdminGet;
 
     // Read the stored state from internal worker storage (errors are non-fatal)
@@ -901,8 +920,11 @@ export const persistence = {
         // time when the stored ydoc state is large or structurally unexpected,
         // causing the DO to be terminated before bindState completes.
         // The lastsync anchor alone is sufficient to determine validity.
+        // Helix anchors are backend revisions; an exact match with the raw
+        // backend content also covers content anchors written before that.
         const lastSynced = storage.get ? await storage.get('lastsync') : undefined;
-        if (lastSynced === current) {
+        if (lastSynced !== undefined
+          && (lastSynced === fetched || (isHelix && lastSynced === fetchedAnchor))) {
           restored = true;
           // eslint-disable-next-line no-console
           console.log('[docroom] Restored from worker persistence', docName, '(lastsync matches da-admin)');
@@ -948,7 +970,7 @@ export const persistence = {
                     ysheets.delete(0, ysheets.length);
                   }
                   // restore from da-admin
-                  json2doc(current, ydoc);
+                  json2doc(fetched, ydoc);
                 } else {
                   // Clear HTML structure
                   const rootType = ydoc.getXmlFragment('prosemirror');
@@ -960,7 +982,7 @@ export const persistence = {
                     }
                   });
                   // Restore from da-admin
-                  aem2doc(current, ydoc);
+                  aem2doc(fetched, ydoc);
                 }
               });
               if (isHelix) {
@@ -974,7 +996,7 @@ export const persistence = {
               // eslint-disable-next-line no-console
               console.log('[docroom] Restored from da-admin', docName, docType);
             } catch (error) {
-              logError(error, '[docroom] Problem restoring state from da-admin', docName, error, current);
+              logError(error, '[docroom] Problem restoring state from da-admin', docName, error, fetched);
               if (!isExpectedPlatformEvent(error)) {
                 showError(ydoc, error);
               }
@@ -991,7 +1013,9 @@ export const persistence = {
 
           // Helix is anchored only after restoring the fetched content.
           // da-admin also anchors its intentional client-first continuation.
-          await safePutLastsync(storage, current, docName, 'after da-admin fetch');
+          if (fetchedAnchor !== undefined) {
+            await safePutLastsync(storage, fetchedAnchor, docName, 'after da-admin fetch');
+          }
         }
       };
 
