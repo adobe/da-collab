@@ -1,3 +1,10 @@
+## [1.8.3](https://github.com/adobe/da-collab/compare/v1.8.2...v1.8.3) (2026-12-04)
+
+
+### Bug Fixes
+
+* **shareddoc:** stop source-bus loads from re-saving unchanged documents ([#213](https://github.com/adobe/da-collab/issues/213)) ([49c9446](https://github.com/adobe/da-collab/commit/49c94462b14ffc0b7b445a2071bd06662c67cd60))
+
 ## [1.8.2](https://github.com/adobe/da-collab/compare/v1.8.1...v1.8.2) (2026-11-18)
 
 
