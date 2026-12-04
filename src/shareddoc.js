@@ -181,6 +181,24 @@ export const safePutLastsync = async (storage, value, docName, context) => {
     logError(storageErr, `[docroom] Failed to write lastsync (${context})`, storageErr);
   }
 };
+
+/**
+ * Serialize HTML the way da-collab writes it. The Helix source bus reformats
+ * stored HTML (indentation, `&#x26;` for `&amp;`), so its raw response never
+ * equals doc2aem output. Used only as the baseline for detecting no-op saves.
+ * Falls back to the raw content if it cannot be parsed; the restore surfaces that error.
+ */
+const toCollabHtml = (html) => {
+  const scratch = new Y.Doc();
+  try {
+    aem2doc(html, scratch);
+    return doc2aem(scratch);
+  } catch {
+    return html;
+  } finally {
+    scratch.destroy();
+  }
+};
 // Matches da-admin EMPTY_DOC_SIZE — the byte-length of doc2aem(empty ydoc).
 // PUTs at or below this size are the deterministic empty stub; allowing one
 // through when no client edit happened silently overwrites real customer content
@@ -853,6 +871,9 @@ export const persistence = {
     // Get document from da-admin (throws on error including 404)
     const timingBeforeDaAdminGet = Date.now();
     current = await persistence.get(docName, conn.auth, ydoc);
+    // Baseline for no-op save detection; restores and the lastsync anchor keep
+    // using the raw backend content.
+    let saved = isHelix && docType !== 'json' && current ? toCollabHtml(current) : current;
     const timingDaAdminGetDuration = Date.now() - timingBeforeDaAdminGet;
 
     // Read the stored state from internal worker storage (errors are non-fatal)
@@ -1023,7 +1044,8 @@ export const persistence = {
               return;
             }
           }
-          current = await persistence.update(ydoc, current, docName);
+          saved = await persistence.update(ydoc, saved, docName);
+          current = saved;
           if (!isHelixDoc(docName, ydoc) || !ydoc.lastSaveError) {
             // eslint-disable-next-line no-param-reassign
             ydoc.hasClientChanged = false;
