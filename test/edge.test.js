@@ -1535,6 +1535,46 @@ describe('Worker test suite', () => {
     }
   });
 
+  it('Test handleApiRequest normalizes a single-slash api.aem.live URL', async () => {
+    const savedFetch = globalThis.fetch;
+    const helixCalls = [];
+    globalThis.fetch = async (url, opts) => {
+      helixCalls.push({ url, opts });
+      return new Response(null, { status: 200 });
+    };
+    const roomFetchCalls = [];
+    const roomNames = [];
+    const myRoom = {
+      fetch(r) {
+        roomFetchCalls.push(r);
+        return new Response(null, { status: 306 });
+      },
+    };
+    const rooms = {
+      idFromName(nm) {
+        roomNames.push(nm);
+        return `id${hash(nm)}`;
+      },
+      get() { return myRoom; },
+    };
+
+    try {
+      const req = {
+        url: 'http://do.re.mi/https:/api.aem.live/o/r/p.html',
+        headers: new Headers(),
+      };
+      const res = await handleApiRequest(req, { rooms, daadmin: {} });
+
+      assert.equal(res.status, 306);
+      assert.equal(helixCalls.length, 1);
+      assert.equal(helixCalls[0].url, 'https://api.aem.live/o/r/p.html');
+      assert.deepStrictEqual(roomNames, ['https://api.aem.live/o/r/p.html']);
+      assert.equal(roomFetchCalls[0].headers.get('X-collab-room'), 'https://api.aem.live/o/r/p.html');
+    } finally {
+      globalThis.fetch = savedFetch;
+    }
+  });
+
   it('Test handleApiRequest routes a da-admin HEAD through the daadmin binding', async () => {
     const savedFetch = globalThis.fetch;
     globalThis.fetch = async () => {

@@ -227,6 +227,11 @@ export const closeConn = async (doc, conn, skipSave = false, closeOptions = unde
   try {
     if (doc.conns.has(conn)) {
       const controlledIds = doc.conns.get(conn);
+      if (!skipSave && conn.readOnly !== true && conn.auth) {
+        // Keep the latest writable connection's auth available for close flush,
+        // even if only read-only viewers remain when the writer disconnects.
+        doc.closingAuth = conn.auth;
+      }
       doc.conns.delete(conn);
       try {
         awarenessProtocol.removeAwarenessStates(doc.awareness, Array.from(controlledIds), null);
@@ -238,14 +243,16 @@ export const closeConn = async (doc, conn, skipSave = false, closeOptions = unde
       }
 
       if (doc.conns.size === 0) {
-        // External changes must discard pending edits. Re-entrant closes from
-        // persistence.update must also skip flushing to avoid awaiting their own save.
-        if (doc.flushSave && !skipSave && !doc.discardPendingChanges) {
-          try {
+        try {
+          // External changes must discard pending edits. Re-entrant closes from
+          // persistence.update must also skip flushing to avoid awaiting their own save.
+          if (doc.flushSave && !skipSave && !doc.discardPendingChanges) {
             await doc.flushSave();
-          } catch (err) {
-            logError(err, '[docroom] Failed to flush on last connection close', doc.name, err);
           }
+        } catch (err) {
+          logError(err, '[docroom] Failed to flush on last connection close', doc.name, err);
+        } finally {
+          delete doc.closingAuth;
         }
         const duration = conn.connectedAt ? Date.now() - conn.connectedAt : 0;
         // eslint-disable-next-line no-console
@@ -565,7 +572,7 @@ export const persistence = {
     const opts = { method: isHelix ? 'POST' : 'PUT', body: putBody };
     const keys = Array.from(ydoc.conns.keys());
     const allReadOnly = keys.length > 0 && keys.every((con) => con.readOnly === true);
-    if (allReadOnly) {
+    if (allReadOnly && !ydoc.closingAuth) {
       // eslint-disable-next-line no-console
       console.log('[docroom] All connections are read only, not storing');
       return { ok: true };
@@ -583,7 +590,8 @@ export const persistence = {
 
     const auth = keys
       .filter((con) => con.readOnly !== true)
-      .map((con) => con.auth);
+      .map((con) => con.auth)
+      .filter(Boolean);
 
     if (auth.length > 0) {
       if (isHelix) {
@@ -592,6 +600,8 @@ export const persistence = {
       } else {
         headers.Authorization = [...new Set(auth)].join(',');
       }
+    } else if (ydoc.closingAuth) {
+      headers.Authorization = ydoc.closingAuth;
     }
 
     opts.headers = new Headers(headers);
@@ -1026,6 +1036,7 @@ export const persistence = {
 
     let saving = false;
     let savingPromise = null;
+    let debouncedSave;
     const saveToAdmin = async () => {
       if (saving) {
         return;
@@ -1034,6 +1045,7 @@ export const persistence = {
         return;
       }
       saving = true;
+      let saveAgain = false;
       savingPromise = (async () => {
         try {
           if (isHelix) {
@@ -1044,21 +1056,27 @@ export const persistence = {
               return;
             }
           }
+          const clientChangeGeneration = ydoc.clientChangeGeneration ?? 0;
           saved = await persistence.update(ydoc, saved, docName);
           current = saved;
+          const changedDuringSave = (ydoc.clientChangeGeneration ?? 0) !== clientChangeGeneration;
           if (!isHelixDoc(docName, ydoc) || !ydoc.lastSaveError) {
             // eslint-disable-next-line no-param-reassign
-            ydoc.hasClientChanged = false;
+            ydoc.hasClientChanged = changedDuringSave;
+            saveAgain = changedDuringSave;
           }
         } finally {
           saving = false;
           savingPromise = null;
+          if (saveAgain && !ydoc.discardPendingChanges && ydoc === docs.get(docName)) {
+            debouncedSave();
+          }
         }
       })();
       await savingPromise;
     };
 
-    const debouncedSave = debounce(saveToAdmin, 2000, { maxWait: 10000 });
+    debouncedSave = debounce(saveToAdmin, 2000, { maxWait: 10000 });
     ydoc.on('update', (update, origin) => {
       if (origin !== ERROR_ORIGIN || !isHelixDoc(docName, ydoc)) {
         debouncedSave(update, origin);
@@ -1074,6 +1092,7 @@ export const persistence = {
         if (isHelixDoc(docName, ydoc) && ydoc.lastSaveError) {
           throw ydoc.lastSaveError;
         }
+        debouncedSave.cancel();
       }
       await saveToAdmin();
       if (isHelixDoc(docName, ydoc) && ydoc.lastSaveError) {
@@ -1130,6 +1149,7 @@ export class WSSharedDoc extends Y.Doc {
     // Flipped by messageListener whenever a sync message advances the state
     // vector. Gates the empty-stub PUT guard in persistence.update — see COR-31.
     this.hasClientChanged = false;
+    this.clientChangeGeneration = 0;
     this.awareness = new awarenessProtocol.Awareness(this);
     this.awareness.setLocalState(null);
 
@@ -1161,6 +1181,7 @@ export class WSSharedDoc extends Y.Doc {
   }
 
   destroy() {
+    delete this.closingAuth;
     this.cancelSave?.();
     clearInterval(this.etagCheckInterval);
     this.etagCheckAbortController?.abort();
@@ -1191,6 +1212,9 @@ export const getYDoc = async (docname, conn, env, storage, timingData, ctx, gc =
 
   if (!doc.conns.get(conn)) {
     doc.conns.set(conn, new Set());
+    if (conn.readOnly !== true) {
+      delete doc.closingAuth;
+    }
     const users = new Set([...doc.conns.keys()].map((c) => c.auth || 'none')).size;
     // eslint-disable-next-line no-console
     console.log('[docroom] Session start', docname, `connections: ${doc.conns.size}`, `users: ${users}`, `readOnly: ${!!conn.readOnly}`);
@@ -1264,6 +1288,7 @@ export const messageListener = async (conn, doc, message) => {
         encoding.writeVarUint(encoder, messageSync);
         const onChange = () => {
           doc.hasClientChanged = true;
+          doc.clientChangeGeneration = (doc.clientChangeGeneration ?? 0) + 1;
         };
         doc.on('update', onChange);
         readSyncMessage(decoder, encoder, doc, conn.readOnly);
@@ -1391,6 +1416,9 @@ export const handleWebSocketMessage = async (conn, docName, env, storage, messag
     // update processed before initSession's own doc.conns registration runs, leaving
     // its clientID attributed to no conn and leaking it forever on close.
     doc.conns.set(conn, new Set());
+    if (conn.readOnly !== true) {
+      delete doc.closingAuth;
+    }
   }
   if (doc?.promise) {
     await doc.promise;

@@ -1053,7 +1053,9 @@ describe('Collab Test Suite', () => {
     const ydoc = new WSSharedDoc(name);
     const docs = setYDoc(name, ydoc);
     let closed = false;
+    const closeToken = 'close-flush';
     const conn = {
+      auth: `Bearer ${closeToken}`,
       close() { closed = true; },
     };
     ydoc.conns.set(conn, new Set());
@@ -1069,12 +1071,365 @@ describe('Collab Test Suite', () => {
       assert(closed);
       assert(ydoc.isDestroyed);
       assert.equal(docs.get(name), undefined);
+      assert.equal(ydoc.closingAuth, undefined);
       assert.equal(errors.length, 1);
       assert(errors[0][0].includes('Failed to flush'));
     } finally {
       console.error = savedError;
       docs.delete(name);
       ydoc.destroy();
+    }
+  });
+
+  it('closeConn preserves the last writable authorization through its flush and clears closingAuth', async () => {
+    const savedFetch = globalThis.fetch;
+    const calls = [];
+    globalThis.fetch = async (url, opts) => {
+      calls.push({ url, opts });
+      return new Response(null, { status: 201, headers: { etag: '"saved"' } });
+    };
+    const docName = 'https://api.aem.live/o/sites/r/source/closing-auth.html';
+    const ydoc = new WSSharedDoc(docName);
+    const docs = setYDoc(docName, ydoc);
+    ydoc.etag = '"old"';
+    const editorToken = 'last-editor';
+    const editorAuth = `Bearer ${editorToken}`;
+    const conn = {
+      auth: editorAuth,
+      readOnly: false,
+      close() {},
+    };
+    ydoc.conns.set(conn, new Set());
+    ydoc.flushSave = () => persistence.put(
+      ydoc,
+      '<main><div><p>last close save with enough content to avoid the empty-stub warning</p></div></main>',
+    );
+
+    try {
+      await closeConn(ydoc, conn);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].opts.headers.get('Authorization'), editorAuth);
+      assert.equal(ydoc.closingAuth, undefined);
+    } finally {
+      globalThis.fetch = savedFetch;
+      docs.delete(docName);
+      ydoc.destroy();
+    }
+  });
+
+  it('closeConn preserves writer authorization when a read-only viewer leaves last', async () => {
+    const savedFetch = globalThis.fetch;
+    const posts = [];
+    const initialHtml = '<main><div><p>initial content long enough to avoid empty warnings</p></div></main>';
+    globalThis.fetch = async (url, opts) => {
+      if (opts?.method === 'POST') {
+        posts.push({ url, opts });
+        return new Response(null, { status: 201, headers: { etag: '"saved"' } });
+      }
+      return new Response(initialHtml, { status: 200, headers: { etag: '"old"' } });
+    };
+    const docName = 'https://api.aem.live/o/sites/r/source/writer-then-viewer.html';
+    const ydoc = new WSSharedDoc(docName);
+    const docs = setYDoc(docName, ydoc);
+    const writerAuth = `Bearer ${'writer-token'}`;
+    const viewerAuth = `Bearer ${'viewer-token'}`;
+    const writer = {
+      auth: writerAuth, readOnly: false, readyState: 1, send() {}, close() {},
+    };
+    const viewer = {
+      auth: viewerAuth, readOnly: true, readyState: 1, send() {}, close() {},
+    };
+    const store = new Map();
+    const storage = {
+      get: async (k) => store.get(k),
+      put: async (k, v) => {
+        if (typeof k === 'string') {
+          store.set(k, v);
+        } else {
+          Object.entries(k).forEach(([ek, ev]) => store.set(ek, ev));
+        }
+      },
+      delete: async (k) => store.delete(k),
+      deleteAll: async () => store.clear(),
+    };
+    ydoc.conns.set(writer, new Set());
+    ydoc.conns.set(viewer, new Set());
+
+    try {
+      await persistence.bindState(docName, ydoc, writer, storage);
+
+      // Apply a client edit via sync message from the writer
+      const clientDoc = new Y.Doc();
+      Y.applyUpdate(clientDoc, Y.encodeStateAsUpdate(ydoc));
+      const svBefore = Y.encodeStateVector(clientDoc);
+      const frag = clientDoc.getXmlFragment('prosemirror');
+      frag.delete(0, frag.length);
+      aem2doc('<main><div><p>writer edit long enough to avoid empty warnings</p></div></main>', clientDoc);
+      const enc = encoding.createEncoder();
+      encoding.writeVarUint(enc, 0);
+      syncProtocol.writeUpdate(enc, Y.encodeStateAsUpdate(clientDoc, svBefore));
+      await messageListener(writer, ydoc, encoding.toUint8Array(enc));
+      clientDoc.destroy();
+
+      // Writer disconnects while read-only viewer remains
+      await closeConn(ydoc, writer);
+      assert.equal(posts.length, 0, 'Must not flush while read-only viewer is still connected');
+      assert.equal(ydoc.conns.size, 1);
+      assert.equal(ydoc.closingAuth, writerAuth);
+
+      // Read-only viewer leaves last: close flush must use writerAuth, never viewerAuth
+      await closeConn(ydoc, viewer);
+      assert.equal(posts.length, 1);
+      assert.equal(posts[0].opts.headers.get('Authorization'), writerAuth);
+      assert.equal(ydoc.closingAuth, undefined);
+      assert(ydoc.isDestroyed);
+    } finally {
+      globalThis.fetch = savedFetch;
+      ydoc.conns.clear();
+      ydoc.destroy();
+      docs.delete(docName);
+    }
+  });
+
+  it('persistence.put uses closingAuth when only read-only viewers remain after a writer left', async () => {
+    const savedFetch = globalThis.fetch;
+    const calls = [];
+    globalThis.fetch = async (url, opts) => {
+      calls.push({ url, opts });
+      return new Response(null, { status: 201, headers: { etag: '"saved"' } });
+    };
+    const docName = 'https://api.aem.live/o/sites/r/source/debounced-with-viewer.html';
+    const ydoc = new WSSharedDoc(docName);
+    const docs = setYDoc(docName, ydoc);
+    ydoc.etag = '"old"';
+    const writerAuth = `Bearer ${'writer-departed'}`;
+    const viewerAuth = `Bearer ${'viewer-remaining'}`;
+    const writer = { auth: writerAuth, readOnly: false, close() {} };
+    const viewer = { auth: viewerAuth, readOnly: true, close() {} };
+    ydoc.conns.set(writer, new Set());
+    ydoc.conns.set(viewer, new Set());
+
+    try {
+      await closeConn(ydoc, writer);
+      const res = await persistence.put(
+        ydoc,
+        '<main><div><p>debounced writer edit while read-only viewer stays open</p></div></main>',
+      );
+      assert(res.ok);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].opts.headers.get('Authorization'), writerAuth);
+    } finally {
+      globalThis.fetch = savedFetch;
+      ydoc.conns.clear();
+      ydoc.destroy();
+      docs.delete(docName);
+    }
+  });
+
+  it('closeConn never captures closingAuth from a read-only connection', async () => {
+    const docName = 'https://api.aem.live/o/sites/r/source/readonly-close.html';
+    const ydoc = new WSSharedDoc(docName);
+    const docs = setYDoc(docName, ydoc);
+    let authSeenDuringFlush;
+    ydoc.flushSave = async () => {
+      authSeenDuringFlush = ydoc.closingAuth;
+    };
+    const viewer1 = { auth: `Bearer ${'ro-1'}`, readOnly: true, close() {} };
+    const viewer2 = { auth: `Bearer ${'ro-2'}`, readOnly: true, close() {} };
+    ydoc.conns.set(viewer1, new Set());
+    ydoc.conns.set(viewer2, new Set());
+
+    try {
+      await closeConn(ydoc, viewer1);
+      assert.equal(ydoc.closingAuth, undefined, 'Read-only disconnect must not set closingAuth');
+
+      await closeConn(ydoc, viewer2);
+      assert.equal(authSeenDuringFlush, undefined, 'Final flush must not receive read-only closingAuth');
+      assert.equal(ydoc.closingAuth, undefined);
+    } finally {
+      ydoc.conns.clear();
+      ydoc.destroy();
+      docs.delete(docName);
+    }
+  });
+
+  it('reconnecting writable client clears stale closingAuth while read-only join preserves it', async () => {
+    const docName = 'https://admin.da.live/source/reconnect-closing-auth.html';
+    const ydoc = new WSSharedDoc(docName);
+    const docs = setYDoc(docName, ydoc);
+    ydoc.promise = Promise.resolve(new Map());
+
+    const writer1Auth = `Bearer ${'writer-1'}`;
+    const writer2Auth = `Bearer ${'writer-2'}`;
+    const writer3Auth = `Bearer ${'writer-3'}`;
+    const viewer1 = { auth: `Bearer ${'viewer-1'}`, readOnly: true, close() {} };
+    const viewer2 = { auth: `Bearer ${'viewer-2'}`, readOnly: true, close() {} };
+    const writer1 = { auth: writer1Auth, readOnly: false, close() {} };
+    const writer2 = { auth: writer2Auth, readOnly: false, close() {} };
+    const writer3 = {
+      auth: writer3Auth, readOnly: false, readyState: 1, send() {}, close() {},
+    };
+    ydoc.conns.set(writer1, new Set());
+    ydoc.conns.set(viewer1, new Set());
+
+    try {
+      await closeConn(ydoc, writer1);
+      assert.equal(ydoc.closingAuth, writer1Auth);
+
+      // Read-only join must not clear the departed writer's closingAuth
+      await getYDoc(docName, viewer2, {}, {});
+      assert.equal(ydoc.closingAuth, writer1Auth);
+
+      // Reconnecting writable client via getYDoc clears stale closingAuth
+      await getYDoc(docName, writer2, {}, {});
+      assert.equal(ydoc.closingAuth, undefined);
+
+      // Reconnecting writable client via handleWebSocketMessage race path also clears closingAuth
+      await closeConn(ydoc, writer2);
+      assert.equal(ydoc.closingAuth, writer2Auth);
+      const syncStep1 = encoding.createEncoder();
+      encoding.writeVarUint(syncStep1, 0);
+      syncProtocol.writeSyncStep1(syncStep1, new Y.Doc());
+      await handleWebSocketMessage(writer3, docName, {}, {}, encoding.toUint8Array(syncStep1));
+      assert.equal(ydoc.closingAuth, undefined);
+
+      // Destroying the doc directly also clears closingAuth
+      await closeConn(ydoc, writer3);
+      assert.equal(ydoc.closingAuth, writer3Auth);
+      ydoc.destroy();
+      assert.equal(ydoc.closingAuth, undefined);
+    } finally {
+      ydoc.conns.clear();
+      ydoc.destroy();
+      docs.delete(docName);
+    }
+  });
+
+  it('edit arriving during an in-flight saveToAdmin keeps hasClientChanged and triggers a follow-up save', async () => {
+    const savedFetch = globalThis.fetch;
+    let pendingSave;
+    let scheduleCount = 0;
+    const mockDebounce = (fn) => {
+      const debounced = (...args) => {
+        scheduleCount += 1;
+        pendingSave = () => fn(...args);
+      };
+      debounced.cancel = () => {
+        pendingSave = undefined;
+      };
+      return debounced;
+    };
+    const pss = await esmock('../src/shareddoc.js', {
+      '../src/debounce.js': { default: mockDebounce },
+    });
+
+    const docName = 'https://api.aem.live/o/sites/r/source/inflight-edit.html';
+    const initialHtml = '<main><div><p>initial content long enough to avoid empty warnings</p></div></main>';
+    const ydoc = new pss.WSSharedDoc(docName);
+    const docs = pss.setYDoc(docName, ydoc);
+    const writerAuth = `Bearer ${'inflight-writer'}`;
+    const conn = {
+      auth: writerAuth, readOnly: false, readyState: 1, send() {}, close() {},
+    };
+    ydoc.conns.set(conn, new Set());
+    const store = new Map();
+    const storage = {
+      get: async (k) => store.get(k),
+      put: async (k, v) => {
+        if (typeof k === 'string') {
+          store.set(k, v);
+        } else {
+          Object.entries(k).forEach(([ek, ev]) => store.set(ek, ev));
+        }
+      },
+      delete: async (k) => store.delete(k),
+      deleteAll: async () => store.clear(),
+    };
+
+    let releaseFirstPost;
+    let signalFirstPostStarted;
+    const firstPostStarted = new Promise((resolve) => {
+      signalFirstPostStarted = resolve;
+    });
+    const posts = [];
+    globalThis.fetch = async (url, opts) => {
+      if (opts?.method === 'POST') {
+        posts.push({ url, body: opts.body, ifMatch: opts.headers.get('If-Match') });
+        if (posts.length === 1) {
+          signalFirstPostStarted();
+          await new Promise((resolve) => {
+            releaseFirstPost = resolve;
+          });
+          return new Response(null, { status: 201, headers: { etag: '"v2"' } });
+        }
+        return new Response(null, { status: 201, headers: { etag: '"v3"' } });
+      }
+      return new Response(initialHtml, { status: 200, headers: { etag: '"v1"' } });
+    };
+
+    const sendClientEdit = async (html) => {
+      const clientDoc = new Y.Doc();
+      Y.applyUpdate(clientDoc, Y.encodeStateAsUpdate(ydoc));
+      const svBefore = Y.encodeStateVector(clientDoc);
+      const frag = clientDoc.getXmlFragment('prosemirror');
+      frag.delete(0, frag.length);
+      aem2doc(html, clientDoc);
+      const enc = encoding.createEncoder();
+      encoding.writeVarUint(enc, 0);
+      syncProtocol.writeUpdate(enc, Y.encodeStateAsUpdate(clientDoc, svBefore));
+      await pss.messageListener(conn, ydoc, encoding.toUint8Array(enc));
+      clientDoc.destroy();
+    };
+
+    try {
+      await pss.persistence.bindState(docName, ydoc, conn, storage);
+
+      // First edit schedules save 1
+      await sendClientEdit('<main><div><p>first edit content long enough to avoid empty warnings</p></div></main>');
+      assert.equal(ydoc.hasClientChanged, true);
+      assert.equal(ydoc.clientChangeGeneration, 1);
+      const runFirstSave = pendingSave;
+      pendingSave = undefined;
+
+      // Start save 1 and wait until its POST is in flight
+      const firstSavePromise = runFirstSave();
+      await firstPostStarted;
+
+      // Second edit arrives while save 1 is in flight; simulate its debounce firing during save 1
+      await sendClientEdit('<main><div><p>second edit content long enough to avoid empty warnings</p></div></main>');
+      assert.equal(ydoc.clientChangeGeneration, 2);
+      const overlappedDebounce = pendingSave;
+      pendingSave = undefined;
+      await overlappedDebounce();
+      assert.equal(posts.length, 1, 'Concurrent debounced save must not overlap in-flight POST');
+
+      // Finish save 1: hasClientChanged must remain true and a follow-up save must be queued
+      const schedulesBeforeFinish = scheduleCount;
+      releaseFirstPost();
+      await firstSavePromise;
+
+      assert.equal(ydoc.hasClientChanged, true, 'In-flight edit must keep hasClientChanged true');
+      assert.equal(scheduleCount, schedulesBeforeFinish + 1, 'Follow-up debouncedSave must be scheduled');
+      assert.equal(typeof pendingSave, 'function');
+      assert(posts[0].body.includes('first edit content'));
+      assert(!posts[0].body.includes('second edit content'));
+
+      // Run the follow-up save and verify edit 2 is persisted and not dropped
+      const runFollowUpSave = pendingSave;
+      pendingSave = undefined;
+      const schedulesBeforeFollowUp = scheduleCount;
+      await runFollowUpSave();
+
+      assert.equal(posts.length, 2, 'Follow-up save must persist the edit that arrived in flight');
+      assert(posts[1].body.includes('second edit content'));
+      assert.equal(posts[1].ifMatch, '"v2"');
+      assert.equal(ydoc.hasClientChanged, false, 'hasClientChanged clears once no further edits arrive');
+      assert.equal(scheduleCount, schedulesBeforeFollowUp, 'No further save should be scheduled');
+    } finally {
+      globalThis.fetch = savedFetch;
+      ydoc.conns.clear();
+      ydoc.destroy();
+      docs.delete(docName);
     }
   });
 
