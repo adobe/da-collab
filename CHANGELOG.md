@@ -1,3 +1,10 @@
+## [1.8.4](https://github.com/adobe/da-collab/compare/v1.8.3...v1.8.4) (2026-12-11)
+
+
+### Bug Fixes
+
+* **deps:** update external fixes ([#194](https://github.com/adobe/da-collab/issues/194)) ([fcd7aba](https://github.com/adobe/da-collab/commit/fcd7abaa8f3cb35a4a85b1297a27d544653021b4))
+
 ## [1.8.3](https://github.com/adobe/da-collab/compare/v1.8.2...v1.8.3) (2026-12-04)
 
 
