@@ -574,12 +574,12 @@ export const persistence = {
       return { ok: true };
     }
 
-    const storedEtag = isHelix ? normalizeEtag(ydoc.etag) : null;
-    if (isHelix && (!storedEtag || storedEtag === '*' || ydoc.etagUnverified)) {
-      throw new Error('Cannot save Helix document without a verified ETag; reload the document');
+    const storedEtag = normalizeEtag(ydoc.etag);
+    if (!storedEtag || storedEtag === '*' || (isHelix && ydoc.etagUnverified)) {
+      throw new Error('Cannot save document without a verified ETag; reload the document');
     }
     const headers = {
-      'If-Match': isHelix ? storedEtag : (normalizeEtag(ydoc.etag) || '*'),
+      'If-Match': storedEtag,
       'X-DA-Initiator': 'collab',
       ...bodyHeaders,
     };
@@ -796,14 +796,6 @@ export const persistence = {
             // eslint-disable-next-line no-console
             console.warn('[docroom] Save version conflict', docName, conflict.message);
             showError(ydoc, conflict);
-            if (!isHelix && ydoc.storage) {
-              try {
-                await ydoc.storage.deleteAll();
-              } catch (storageErr) {
-                // eslint-disable-next-line no-console
-                console.error('[docroom] Failed to clean storage', storageErr);
-              }
-            }
             await invalidateFromAdmin(docName, true);
             return current;
           }
