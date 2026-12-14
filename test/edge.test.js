@@ -281,6 +281,24 @@ describe('Worker test suite', () => {
     testYdoc.destroy();
   });
 
+  it('Docroom syncFromAdmin discards pending edits for da-admin docs', async () => {
+    const ydocName = 'http://foobar.com/a/b/discard.html';
+    const testYdoc = new WSSharedDoc(ydocName);
+    setYDoc(ydocName, testYdoc);
+    let flushed = false;
+    testYdoc.flushSave = async () => {
+      flushed = true;
+    };
+    testYdoc.conns.set({ close() {} }, 1234);
+
+    const dr = new DocRoom({});
+    const resp = await dr.fetch({ url: `${ydocName}?api=syncAdmin` });
+    assert.equal(200, resp.status);
+    assert.equal(testYdoc.discardPendingChanges, true);
+    assert.equal(flushed, false);
+    testYdoc.destroy();
+  });
+
   it('Unknown doc update request gives 404', async () => {
     const dr = new DocRoom({});
 

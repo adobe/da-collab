@@ -364,7 +364,9 @@ export class DocRoom extends DurableObject {
           return new Response('Not Found', { status: 404 });
         }
       case 'syncAdmin':
-        if (await invalidateFromAdmin(docName)) {
+        // da-admin writes unconditionally (If-Match: *), so flushing pending
+        // edits would overwrite the outside write. Helix saves are ETag-guarded.
+        if (await invalidateFromAdmin(docName, !isHelixDoc(docName, this.env))) {
           return new Response('OK', { status: 200 });
         } else {
           return new Response('Not Found', { status: 404 });
