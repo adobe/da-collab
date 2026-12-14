@@ -178,7 +178,7 @@ describe('Collab Test Suite', () => {
     const ydoc = { daadmin };
     const result = await persistence.get('foo', undefined, ydoc);
     assert.equal(result, 'content');
-    assert.equal(ydoc.etag, undefined, 'da-admin GET must not track ETags');
+    assert.equal(ydoc.etag, '"abc"', 'da-admin GET tracks the normalized ETag');
     assert.equal(ydoc.etagUnverified, undefined);
   });
 
@@ -304,7 +304,7 @@ describe('Collab Test Suite', () => {
     daadmin.fetch = async (url, opts) => {
       assert.equal(url, 'foo');
       assert.equal(opts.method, 'PUT');
-      assert.equal(opts.headers.get('If-Match'), '*', 'Should include If-Match: * header');
+      assert.equal(opts.headers.get('If-Match'), '"e"', 'Should include the document ETag');
       assert.equal(await opts.body.get('data').text(), 'test');
       return {
         ok: true, status: 200, statusText: 'OK - Stored', headers: new Headers(),
@@ -312,11 +312,25 @@ describe('Collab Test Suite', () => {
     };
     const conns = new Map();
     // conns.set({}, new Set());
-    const result = await persistence.put({ name: 'foo', conns, daadmin }, 'test');
+    const result = await persistence.put({
+      name: 'foo', conns, daadmin, etag: '"e"',
+    }, 'test');
     assert(result.ok);
     assert.equal(result.status, 200);
     assert.equal(result.statusText, 'OK - Stored');
   });
+
+  for (const etag of [undefined, null, '*']) {
+    it(`a da-admin save without a verified ETag (${etag}) is refused`, async () => {
+      const daadmin = { fetch: async () => assert.fail('Do not send an unprotected save') };
+      await assert.rejects(
+        persistence.put({
+          name: 'foo', conns: new Map(), daadmin, etag,
+        }, 'test'),
+        /without a verified ETag/,
+      );
+    });
+  }
 
   it('Test persistence put ok with auth', async () => {
     const daadmin = {};
@@ -325,7 +339,7 @@ describe('Collab Test Suite', () => {
       assert.equal(opts.method, 'PUT');
       assert.equal('myauth', opts.headers.get('Authorization'));
       assert.equal('collab', opts.headers.get('X-DA-Initiator'));
-      assert.equal('*', opts.headers.get('If-Match'));
+      assert.equal('"e"', opts.headers.get('If-Match'));
       assert.equal(await opts.body.get('data').text(), 'test');
       return {
         ok: true, status: 200, statusText: 'OK - Stored too', headers: new Headers(),
@@ -333,7 +347,9 @@ describe('Collab Test Suite', () => {
     };
     const conns = new Map();
     conns.set({ auth: 'myauth' }, new Set());
-    const result = await persistence.put({ name: 'foo', conns, daadmin }, 'test');
+    const result = await persistence.put({
+      name: 'foo', conns, daadmin, etag: '"e"',
+    }, 'test');
     assert(result.ok);
     assert.equal(result.status, 200);
     assert.equal(result.statusText, 'OK - Stored too');
@@ -344,13 +360,15 @@ describe('Collab Test Suite', () => {
     daadmin.fetch = async (url, opts) => {
       assert.equal(url, 'foo');
       assert.equal(opts.method, 'PUT');
-      assert.equal(opts.headers.get('If-Match'), '*');
+      assert.equal(opts.headers.get('If-Match'), '"e"');
       assert.equal(await opts.body.get('data').text(), 'test');
       return {
         ok: true, status: 200, statusText: 'OK', headers: new Headers(),
       };
     };
-    const result = await persistence.put({ name: 'foo', conns: new Map(), daadmin }, 'test');
+    const result = await persistence.put({
+      name: 'foo', conns: new Map(), daadmin, etag: '"e"',
+    }, 'test');
     assert(result.ok);
   });
 
@@ -361,7 +379,7 @@ describe('Collab Test Suite', () => {
       assert.equal(opts.method, 'PUT');
       assert.equal(opts.headers.get('authorization'), 'auth');
       assert.equal(opts.headers.get('X-DA-Initiator'), 'collab');
-      assert.equal(opts.headers.get('If-Match'), '*');
+      assert.equal(opts.headers.get('If-Match'), '"e"');
       assert.equal(await opts.body.get('data').text(), 'test');
       return {
         ok: true, status: 200, statusText: 'okidoki', headers: new Headers(),
@@ -371,6 +389,7 @@ describe('Collab Test Suite', () => {
       name: 'foo',
       conns: new Map().set({ auth: 'auth', authActions: ['read', 'write'] }, new Set()),
       daadmin,
+      etag: '"e"',
     }, 'test');
     assert(result.ok);
     assert.equal(result.status, 200);
@@ -681,14 +700,11 @@ describe('Collab Test Suite', () => {
     assert.equal(false, ydoc.hasClientChanged, 'Sync step 1 (no doc mutation) must not flip the flag');
   });
 
-  it('Test persistence update closes all and cleans storage on 412', async () => {
+  it('Test persistence update closes all and reloads on 412', async () => {
     const docName = 'https://admin.da.live/source/foo.html';
     const ydoc = new WSSharedDoc(docName);
 
-    const storageDeleteAllCalled = [];
-    ydoc.storage = {
-      deleteAll: async () => storageDeleteAllCalled.push('deleteAll'),
-    };
+    ydoc.etag = '"stale"';
 
     const closeCalled = [];
     const conn1 = { close: () => closeCalled.push('close1'), readOnly: false };
@@ -708,9 +724,6 @@ describe('Collab Test Suite', () => {
 
     const result = await persistence.update(ydoc, '<main><div><p>old content</p></div></main>', 'test.html');
 
-    // Should have cleaned storage
-    assert.equal(storageDeleteAllCalled.length, 1, 'Should have called storage.deleteAll');
-
     // Should have closed all connections
     assert.equal(closeCalled.length, 2, 'Should have closed both connections');
 
@@ -729,9 +742,7 @@ describe('Collab Test Suite', () => {
 
     // First connection and 412 scenario
     const ydoc = new WSSharedDoc(docName);
-    ydoc.storage = {
-      deleteAll: async () => {},
-    };
+    ydoc.etag = '"stale"';
 
     const conn1 = { close: () => {}, readOnly: false };
     ydoc.conns.set(conn1, new Set(['client1']));
@@ -761,7 +772,7 @@ describe('Collab Test Suite', () => {
   it('Test ydoc error map is set on 412', async () => {
     const docName = 'https://admin.da.live/source/baz.html';
     const ydoc = new WSSharedDoc(docName);
-    ydoc.storage = { deleteAll: async () => {} };
+    ydoc.etag = '"stale"';
 
     const conn1 = { close: () => {}, readOnly: false };
     ydoc.conns.set(conn1, new Set());
@@ -3486,7 +3497,9 @@ describe('Collab Test Suite', () => {
       [{ auth: 'auth-a' }, new Set()],
       [{ auth: 'read-only', readOnly: true }, new Set()],
     ]);
-    const ydoc = { name: 'https://admin.da.live/source/x.html', conns, daadmin };
+    const ydoc = {
+      name: 'https://admin.da.live/source/x.html', conns, daadmin, etag: 'W/"current"',
+    };
     const body = 'plain html content larger than empty stub padding padding padding padding padding padding';
     await persistence.put(ydoc, body);
 
@@ -3504,8 +3517,8 @@ describe('Collab Test Suite', () => {
     );
     assert.equal(calls[0].opts.method, 'PUT');
     assert.equal(calls[0].opts.headers.get('Authorization'), 'auth-a,auth-b');
-    assert.equal(calls[0].opts.headers.get('If-Match'), '*');
-    assert.equal(ydoc.etag, undefined, 'da-admin PUT must not track ETags');
+    assert.equal(calls[0].opts.headers.get('If-Match'), '"current"', 'sends the stored ETag');
+    assert.equal(ydoc.etag, '"unused"', 'da-admin PUT tracks the response ETag');
     assert.equal(ydoc.etagUnverified, undefined);
     assert.equal(ydoc.saveGeneration, undefined);
     assert.equal(ydoc.pendingPuts, undefined);
@@ -3541,7 +3554,7 @@ describe('Collab Test Suite', () => {
         const origin = mode === 'local' ? 'http://localhost:3000' : 'https://api.aem.live';
         assert.equal(url, isHelix ? `${origin}/o/sites/r/source/p.html` : name);
         assert.equal(opts.method, isHelix ? 'POST' : 'PUT');
-        assert.equal(opts.headers.get('If-Match'), isHelix ? '"initial"' : '*');
+        assert.equal(opts.headers.get('If-Match'), '"initial"');
         assert.equal(opts.headers.get('Authorization'), isHelix ? 'auth-a' : 'auth-a,auth-b');
         if (isHelix) {
           assert.strictEqual(opts.body, body);
@@ -3551,7 +3564,7 @@ describe('Collab Test Suite', () => {
           assert.equal(await opts.body.get('data').text(), body);
           assert.equal(opts.headers.get('Content-Type'), null);
         }
-        assert.equal(ydoc.etag, isHelix ? '"saved"' : 'W/"initial"');
+        assert.equal(ydoc.etag, '"saved"');
       } finally {
         globalThis.fetch = savedFetch;
       }
