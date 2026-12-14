@@ -178,7 +178,7 @@ describe('Collab Test Suite', () => {
     const ydoc = { daadmin };
     const result = await persistence.get('foo', undefined, ydoc);
     assert.equal(result, 'content');
-    assert.equal(ydoc.etag, undefined, 'da-admin GET must not track ETags');
+    assert.equal(ydoc.etag, '"abc"', 'da-admin GET tracks the normalized ETag');
     assert.equal(ydoc.etagUnverified, undefined);
   });
 
@@ -3504,8 +3504,8 @@ describe('Collab Test Suite', () => {
     );
     assert.equal(calls[0].opts.method, 'PUT');
     assert.equal(calls[0].opts.headers.get('Authorization'), 'auth-a,auth-b');
-    assert.equal(calls[0].opts.headers.get('If-Match'), '*');
-    assert.equal(ydoc.etag, undefined, 'da-admin PUT must not track ETags');
+    assert.equal(calls[0].opts.headers.get('If-Match'), '*', 'no known ETag falls back to *');
+    assert.equal(ydoc.etag, '"unused"', 'da-admin PUT tracks the response ETag');
     assert.equal(ydoc.etagUnverified, undefined);
     assert.equal(ydoc.saveGeneration, undefined);
     assert.equal(ydoc.pendingPuts, undefined);
@@ -3541,7 +3541,7 @@ describe('Collab Test Suite', () => {
         const origin = mode === 'local' ? 'http://localhost:3000' : 'https://api.aem.live';
         assert.equal(url, isHelix ? `${origin}/o/sites/r/source/p.html` : name);
         assert.equal(opts.method, isHelix ? 'POST' : 'PUT');
-        assert.equal(opts.headers.get('If-Match'), isHelix ? '"initial"' : '*');
+        assert.equal(opts.headers.get('If-Match'), '"initial"');
         assert.equal(opts.headers.get('Authorization'), isHelix ? 'auth-a' : 'auth-a,auth-b');
         if (isHelix) {
           assert.strictEqual(opts.body, body);
@@ -3551,7 +3551,7 @@ describe('Collab Test Suite', () => {
           assert.equal(await opts.body.get('data').text(), body);
           assert.equal(opts.headers.get('Content-Type'), null);
         }
-        assert.equal(ydoc.etag, isHelix ? '"saved"' : 'W/"initial"');
+        assert.equal(ydoc.etag, '"saved"');
       } finally {
         globalThis.fetch = savedFetch;
       }

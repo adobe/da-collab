@@ -525,6 +525,9 @@ export const persistence = {
       if (isHelix) {
         // eslint-disable-next-line no-param-reassign
         ydoc.etag = etag;
+      } else {
+        // eslint-disable-next-line no-param-reassign
+        ydoc.etag = normalizeEtag(initialReq.headers?.get('etag'));
       }
       return docType === 'json' ? initialReq.json() : initialReq.text();
     } else {
@@ -576,7 +579,7 @@ export const persistence = {
       throw new Error('Cannot save Helix document without a verified ETag; reload the document');
     }
     const headers = {
-      'If-Match': isHelix ? storedEtag : '*',
+      'If-Match': isHelix ? storedEtag : (normalizeEtag(ydoc.etag) || '*'),
       'X-DA-Initiator': 'collab',
       ...bodyHeaders,
     };
@@ -621,6 +624,11 @@ export const persistence = {
     const {
       ok, status, statusText, body, headers: respHeaders,
     } = response;
+
+    if (ok && !isHelix) {
+      // eslint-disable-next-line no-param-reassign
+      ydoc.etag = normalizeEtag(respHeaders?.get('etag'));
+    }
 
     if (ok && isHelix) {
       const etag = respHeaders.get('etag');
@@ -781,30 +789,25 @@ export const persistence = {
         const { ok, status, statusText } = await persistence.put(ydoc, content);
 
         if (!ok) {
-          if (status === 412 && isHelix) {
-            const conflict = new Error('412 - Helix document changed externally; reloading the document');
+          if (status === 412) {
+            const conflict = new Error('412 - document changed externally (or was deleted); reloading the document');
             // eslint-disable-next-line no-param-reassign
             ydoc.lastSaveError = conflict;
             // eslint-disable-next-line no-console
-            console.warn('[docroom] Helix version conflict', docName, conflict.message);
+            console.warn('[docroom] Save version conflict', docName, conflict.message);
             showError(ydoc, conflict);
-            await invalidateFromAdmin(docName, true);
-            return current;
-          }
-          if (status === 412) {
-            // Document doesn't exist - clean up cached state
-            if (ydoc.storage) {
+            if (!isHelix && ydoc.storage) {
               try {
                 await ydoc.storage.deleteAll();
-                // eslint-disable-next-line no-console
-                console.log('[docroom] Cleaned worker storage after 412 (document deleted)');
               } catch (storageErr) {
                 // eslint-disable-next-line no-console
                 console.error('[docroom] Failed to clean storage', storageErr);
               }
             }
+            await invalidateFromAdmin(docName, true);
+            return current;
           }
-          closeAll = (status === 401 || status === 403 || status === 412);
+          closeAll = (status === 401 || status === 403);
           throw new Error(`${status} - ${statusText}`);
         }
 
