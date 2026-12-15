@@ -1,3 +1,38 @@
+## [1.8.4](https://github.com/adobe/da-collab/compare/v1.8.3...v1.8.4) (2026-12-11)
+
+
+### Bug Fixes
+
+* **deps:** update external fixes ([#194](https://github.com/adobe/da-collab/issues/194)) ([fcd7aba](https://github.com/adobe/da-collab/commit/fcd7abaa8f3cb35a4a85b1297a27d544653021b4))
+
+## [1.8.3](https://github.com/adobe/da-collab/compare/v1.8.2...v1.8.3) (2026-12-04)
+
+
+### Bug Fixes
+
+* **shareddoc:** stop source-bus loads from re-saving unchanged documents ([#213](https://github.com/adobe/da-collab/issues/213)) ([49c9446](https://github.com/adobe/da-collab/commit/49c94462b14ffc0b7b445a2071bd06662c67cd60))
+
+## [1.8.2](https://github.com/adobe/da-collab/compare/v1.8.1...v1.8.2) (2026-11-18)
+
+
+### Bug Fixes
+
+* **shareddoc:** bump da-parser to 2.2.1 to keep image focal points ([#208](https://github.com/adobe/da-collab/issues/208)) ([8f517bb](https://github.com/adobe/da-collab/commit/8f517bbd9ea208a5f3611b0173a11f4a6d1ff7bd))
+
+## [1.8.1](https://github.com/adobe/da-collab/compare/v1.8.0...v1.8.1) (2026-10-15)
+
+
+### Bug Fixes
+
+* **hlx6:** Poll api.aem.live for changes ([#205](https://github.com/adobe/da-collab/issues/205)) ([f85785a](https://github.com/adobe/da-collab/commit/f85785ae98bba145863bbcc1b14dcecc58df0cd4))
+
+# [1.8.0](https://github.com/adobe/da-collab/compare/v1.7.11...v1.8.0) (2026-10-09)
+
+
+### Features
+
+* **shareddoc:** bump da-parser to 2.2.0 for link-img support ([#202](https://github.com/adobe/da-collab/issues/202)) ([7f47f88](https://github.com/adobe/da-collab/commit/7f47f884c9c2ab735acb5f3b985e78f1e01b9963))
+
 ## [1.7.11](https://github.com/adobe/da-collab/compare/v1.7.10...v1.7.11) (2026-10-08)
 
 
