@@ -5096,7 +5096,7 @@ describe('Collab Test Suite', () => {
           assert.strictEqual(docs.get(ydoc.name), ydoc);
           assert.equal(errors.length, 0);
           assert.equal(logged.length, 1);
-          assert(logged[0][0].includes('rate limited'));
+          assert(logged[0][0].includes('429'));
         } finally {
           console.warn = savedWarn;
           console.error = savedError;
