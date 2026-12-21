@@ -438,8 +438,6 @@ export const invalidateFromAdmin = async (docName, discardPendingChanges = false
 
 const normalizeEtag = (etag) => (etag ? etag.replace(/^W\//, '') : null);
 
-const ETAG_CHECK_BUSY_SHARE = 0.5;
-const ETAG_CHECK_BUSY_DELAY = 30000;
 const ETAG_CHECK_MAX_RETRY_AFTER = 60000;
 
 // The HEAD polls share the site's source rate limit with every editor and app:
@@ -453,7 +451,7 @@ const getEtagCheckDelay = (res) => {
   }
   const limit = Number(res.headers.get('x-ratelimit-limit'));
   const rate = Number(res.headers.get('x-ratelimit-rate'));
-  return limit > 0 && rate >= ETAG_CHECK_BUSY_SHARE * limit ? ETAG_CHECK_BUSY_DELAY : 0;
+  return limit > 0 && rate >= limit / 2 ? 30000 : 0;
 };
 
 async function getHelixEtagBaseline(backend, docName, opts, initialResponse) {
@@ -713,6 +711,11 @@ export const persistence = {
             || ydoc.etag !== etag || ydoc.saveGeneration !== saveGeneration) {
             return;
           }
+          if (res.status === 429) {
+            // eslint-disable-next-line no-console
+            console.warn(`[docroom] Etag HEAD 429 rate limited; next check in ${delay / 1000}s`, ydoc.name);
+            return;
+          }
           if (res.status === 401 || res.status === 403) {
             const reason = res.status === 401 ? 'unauthorized' : 'forbidden';
             const code = res.status === 401 ? 4401 : 4403;
@@ -734,11 +737,6 @@ export const persistence = {
       }
       if (res.status === 404 || res.status === 410) {
         await invalidateFromAdmin(ydoc.name, true);
-        return;
-      }
-      if (res.status === 429) {
-        // eslint-disable-next-line no-console
-        console.warn(`[docroom] Etag HEAD rate limited; next check in ${getEtagCheckDelay(res) / 1000}s`, ydoc.name);
         return;
       }
       if (!res.ok) {

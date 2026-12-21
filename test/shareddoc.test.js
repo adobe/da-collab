@@ -5036,12 +5036,12 @@ describe('Collab Test Suite', () => {
       assert.equal(peer.closed, false);
     });
 
-    for (const [status, level] of [[500, 'error'], [503, 'error']]) {
+    for (const status of [500, 503]) {
       it(`HEAD ${status} is logged without invalidating and permits the next poll`, async () => {
         const { ydoc, conn, docs } = makeDoc(`failed-${status}`);
         const logged = [];
-        const savedLog = console[level];
-        console[level] = (...args) => logged.push(args);
+        const savedError = console.error;
+        console.error = (...args) => logged.push(args);
         let calls = 0;
         globalThis.fetch = async () => {
           calls += 1;
@@ -5059,7 +5059,7 @@ describe('Collab Test Suite', () => {
           assert.equal(logged.length, 1);
           assert(logged[0][0].includes(String(status)));
         } finally {
-          console[level] = savedLog;
+          console.error = savedError;
         }
       });
     }
