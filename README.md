@@ -74,7 +74,10 @@ Helix polling retries the distinct tokens of other active collaborators after a 
 Connections using rejected tokens close with 4401/4403 so the editor can refresh authentication;
 stored pending edits are preserved and no save is attempted with rejected credentials.
 Other failed HEAD requests and successful responses without an ETag are logged and retried on the next
-interval without disconnecting editors. Only one HEAD request is in flight per document, and
+interval without disconnecting editors. HEAD requests share the site's `source` rate limit. A 429
+delays the next HEAD by `retry-after` (60 seconds when it is missing or invalid, at most 60
+seconds); `x-ratelimit-rate` at or above half of `x-ratelimit-limit` delays it by 30 seconds.
+Only one HEAD request is in flight per document, and
 responses overlapping a local save or belonging to an old session are ignored. Polling starts
 only if initialization finishes for the current, connected document. Destroying the document
 clears its polling timer and aborts any pending HEAD request; late initialization cannot restart

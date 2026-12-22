@@ -438,6 +438,22 @@ export const invalidateFromAdmin = async (docName, discardPendingChanges = false
 
 const normalizeEtag = (etag) => (etag ? etag.replace(/^W\//, '') : null);
 
+const ETAG_CHECK_MAX_RETRY_AFTER = 60000;
+
+// The HEAD polls share the site's source rate limit with every editor and app:
+// wait for retry-after after a 429, and back off while the site is busy.
+const getEtagCheckDelay = (res) => {
+  if (res.status === 429) {
+    const seconds = Number(res.headers.get('retry-after'));
+    return seconds > 0
+      ? Math.min(seconds * 1000, ETAG_CHECK_MAX_RETRY_AFTER)
+      : ETAG_CHECK_MAX_RETRY_AFTER;
+  }
+  const limit = Number(res.headers.get('x-ratelimit-limit'));
+  const rate = Number(res.headers.get('x-ratelimit-rate'));
+  return limit > 0 && rate >= limit / 2 ? 30000 : 0;
+};
+
 async function getHelixEtagBaseline(backend, docName, opts, initialResponse) {
   let response = initialResponse;
   try {
@@ -649,13 +665,15 @@ export const persistence = {
   /**
    * Issue a HEAD request to Helix and compare the document's current ETag
    * against the one stored on the ydoc (`ydoc.etag`). Ignore obsolete responses
-   * and retry failed requests on the next polling interval.
+   * and retry failed requests on the next polling interval. A 429 or a busy site
+   * delays the next request (see getEtagCheckDelay).
    * @param {WSSharedDoc} ydoc - the ydoc holding the last known ETag.
    */
   checkEtag: async (ydoc) => {
     if (!isHelixDoc(ydoc.name, ydoc)
       || ydoc.isDestroyed || ydoc !== docs.get(ydoc.name) || ydoc.conns.size === 0
-      || ydoc.etagCheckAbortController || ydoc.pendingPuts > 0) {
+      || ydoc.etagCheckAbortController || ydoc.pendingPuts > 0
+      || Date.now() < (ydoc.etagCheckNotBefore ?? 0)) {
       return;
     }
     const { etag, saveGeneration } = ydoc;
@@ -683,9 +701,19 @@ export const persistence = {
           // eslint-disable-next-line no-await-in-loop
           res = await backend.fetch(ydoc.name, opts);
           res.body?.cancel();
+          const delay = getEtagCheckDelay(res);
+          if (delay) {
+            // eslint-disable-next-line no-param-reassign
+            ydoc.etagCheckNotBefore = Date.now() + delay;
+          }
           if (ydoc.isDestroyed || controller.signal.aborted
             || ydoc !== docs.get(ydoc.name) || ydoc.conns.size === 0
             || ydoc.etag !== etag || ydoc.saveGeneration !== saveGeneration) {
+            return;
+          }
+          if (res.status === 429) {
+            // eslint-disable-next-line no-console
+            console.warn(`[docroom] Etag HEAD 429 rate limited; next check in ${delay / 1000}s`, ydoc.name);
             return;
           }
           if (res.status === 401 || res.status === 403) {

@@ -5036,12 +5036,12 @@ describe('Collab Test Suite', () => {
       assert.equal(peer.closed, false);
     });
 
-    for (const [status, level] of [[429, 'error'], [500, 'error'], [503, 'error']]) {
+    for (const status of [500, 503]) {
       it(`HEAD ${status} is logged without invalidating and permits the next poll`, async () => {
         const { ydoc, conn, docs } = makeDoc(`failed-${status}`);
         const logged = [];
-        const savedLog = console[level];
-        console[level] = (...args) => logged.push(args);
+        const savedError = console.error;
+        console.error = (...args) => logged.push(args);
         let calls = 0;
         globalThis.fetch = async () => {
           calls += 1;
@@ -5059,10 +5059,119 @@ describe('Collab Test Suite', () => {
           assert.equal(logged.length, 1);
           assert(logged[0][0].includes(String(status)));
         } finally {
-          console[level] = savedLog;
+          console.error = savedError;
         }
       });
     }
+
+    for (const [retryAfter, pause] of [['20', 20000], [null, 60000], ['300', 60000]]) {
+      it(`HEAD 429 with retry-after ${retryAfter} waits ${pause / 1000} s before the next poll`, async () => {
+        const { ydoc, conn, docs } = makeDoc(`rate-limited-${retryAfter}`);
+        const logged = [];
+        const savedWarn = console.warn;
+        const savedError = console.error;
+        const savedNow = Date.now;
+        const errors = [];
+        console.warn = (...args) => logged.push(args);
+        console.error = (...args) => errors.push(args);
+        let now = 1000000;
+        Date.now = () => now;
+        let calls = 0;
+        globalThis.fetch = async () => {
+          calls += 1;
+          return calls === 1
+            ? new Response(null, { status: 429, headers: retryAfter ? { 'retry-after': retryAfter } : {} })
+            : new Response(null, { headers: { etag: ydoc.etag } });
+        };
+        try {
+          await persistence.checkEtag(ydoc);
+          now += pause - 1;
+          await persistence.checkEtag(ydoc);
+          assert.equal(calls, 1);
+          now += 1;
+          await persistence.checkEtag(ydoc);
+
+          assert.equal(calls, 2);
+          assert.equal(conn.closed, false);
+          assert.strictEqual(docs.get(ydoc.name), ydoc);
+          assert.equal(errors.length, 0);
+          assert.equal(logged.length, 1);
+          assert(logged[0][0].includes('429'));
+        } finally {
+          console.warn = savedWarn;
+          console.error = savedError;
+          Date.now = savedNow;
+        }
+      });
+    }
+
+    it('a HEAD 429 overlapping a save still waits for retry-after', async () => {
+      const { ydoc } = makeDoc('rate-limited-during-save');
+      const savedWarn = console.warn;
+      const savedNow = Date.now;
+      console.warn = () => {};
+      let now = 1000000;
+      Date.now = () => now;
+      let calls = 0;
+      globalThis.fetch = async () => {
+        calls += 1;
+        ydoc.saveGeneration = (ydoc.saveGeneration ?? 0) + 1;
+        return new Response(null, { status: 429, headers: { 'retry-after': '60' } });
+      };
+      try {
+        await persistence.checkEtag(ydoc);
+        now += 59999;
+        await persistence.checkEtag(ydoc);
+
+        assert.equal(calls, 1);
+      } finally {
+        console.warn = savedWarn;
+        Date.now = savedNow;
+      }
+    });
+
+    it('x-ratelimit-rate at half of x-ratelimit-limit delays the next poll by 30 s', async () => {
+      const { ydoc, conn } = makeDoc('busy-site');
+      const savedNow = Date.now;
+      let now = 1000000;
+      Date.now = () => now;
+      let calls = 0;
+      globalThis.fetch = async () => {
+        calls += 1;
+        return new Response(null, {
+          headers: { etag: ydoc.etag, 'x-ratelimit-limit': '30', 'x-ratelimit-rate': '15.000' },
+        });
+      };
+      try {
+        await persistence.checkEtag(ydoc);
+        now += 29999;
+        await persistence.checkEtag(ydoc);
+        assert.equal(calls, 1);
+        now += 1;
+        await persistence.checkEtag(ydoc);
+
+        assert.equal(calls, 2);
+        assert.equal(conn.closed, false);
+      } finally {
+        Date.now = savedNow;
+      }
+    });
+
+    it('x-ratelimit-rate below half of x-ratelimit-limit keeps the next poll on time', async () => {
+      const { ydoc } = makeDoc('quiet-site');
+      let calls = 0;
+      globalThis.fetch = async () => {
+        calls += 1;
+        return new Response(null, {
+          headers: { etag: ydoc.etag, 'x-ratelimit-limit': '30', 'x-ratelimit-rate': '14.900' },
+        });
+      };
+
+      await persistence.checkEtag(ydoc);
+      await persistence.checkEtag(ydoc);
+
+      assert.equal(calls, 2);
+    });
 
     describe('Helix flush acknowledgements', () => {
       let ydoc;
