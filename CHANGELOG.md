@@ -1,3 +1,9 @@
+## [1.8.5](https://github.com/adobe/da-collab/compare/v1.8.4...v1.8.5) (2026-12-22)
+
+### Bug Fixes
+
+* **hlx6:** use retry-after and back off ETag polls on busy sites ([#220](https://github.com/adobe/da-collab/issues/220)) ([b81c17b](https://github.com/adobe/da-collab/commit/b81c17bb4af6333e8a0296145fb1474919c0b3e0))
+
 ## [1.8.4](https://github.com/adobe/da-collab/compare/v1.8.3...v1.8.4) (2026-12-11)
 
 
