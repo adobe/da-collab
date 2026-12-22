@@ -5064,7 +5064,15 @@ describe('Collab Test Suite', () => {
       });
     }
 
-    for (const [retryAfter, pause] of [['20', 20000], [null, 60000], ['300', 60000]]) {
+    for (const [retryAfter, pause] of [
+      ['20', 20000],
+      [null, 60000],
+      ['300', 60000],
+      ['0', 60000],
+      // 20 s after the mocked clock: the HTTP-date form is not parsed
+      ['Thu, 01 Jan 1970 00:17:00 GMT', 60000],
+      ['soon', 60000],
+    ]) {
       it(`HEAD 429 with retry-after ${retryAfter} waits ${pause / 1000} s before the next poll`, async () => {
         const { ydoc, conn, docs } = makeDoc(`rate-limited-${retryAfter}`);
         const logged = [];
@@ -5172,6 +5180,22 @@ describe('Collab Test Suite', () => {
 
       assert.equal(calls, 2);
     });
+
+    for (const [status, etag] of [[404, null], [410, null], [200, '"new"']]) {
+      it(`HEAD ${status}${etag ? ' with a changed ETag' : ''} on a busy site still invalidates at once`, async () => {
+        const { ydoc, conn, docs } = makeDoc(`busy-invalidate-${status}`);
+        const headers = { 'x-ratelimit-limit': '30', 'x-ratelimit-rate': '15.000' };
+        if (etag) {
+          headers.etag = etag;
+        }
+        globalThis.fetch = async () => new Response(null, { status, headers });
+
+        await persistence.checkEtag(ydoc);
+
+        assert(conn.closed);
+        assert.equal(docs.get(ydoc.name), undefined);
+      });
+    }
 
     describe('Helix flush acknowledgements', () => {
       let ydoc;

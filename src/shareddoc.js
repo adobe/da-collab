@@ -439,6 +439,7 @@ export const invalidateFromAdmin = async (docName, discardPendingChanges = false
 const normalizeEtag = (etag) => (etag ? etag.replace(/^W\//, '') : null);
 
 const ETAG_CHECK_MAX_RETRY_AFTER = 60000;
+const ETAG_CHECK_BUSY_DELAY = 30000;
 
 // The HEAD polls share the site's source rate limit with every editor and app:
 // wait for retry-after after a 429, and back off while the site is busy.
@@ -451,7 +452,7 @@ const getEtagCheckDelay = (res) => {
   }
   const limit = Number(res.headers.get('x-ratelimit-limit'));
   const rate = Number(res.headers.get('x-ratelimit-rate'));
-  return limit > 0 && rate >= limit / 2 ? 30000 : 0;
+  return limit > 0 && rate >= limit / 2 ? ETAG_CHECK_BUSY_DELAY : 0;
 };
 
 async function getHelixEtagBaseline(backend, docName, opts, initialResponse) {
