@@ -2271,6 +2271,51 @@ describe('Collab Test Suite', () => {
     assert.equal('save failed', decoding.readVarString(decoder), 'error message must be included');
   });
 
+  it('messageFlushRequest of a viewer of a Helix document is refused', async () => {
+    const flushed = [];
+    const sent = [];
+
+    const doc = new Y.Doc();
+    doc.name = 'https://api.aem.live/o/sites/r/source/page.html';
+    doc.conns = new Map();
+    doc.awareness = { getStates: () => new Map(), on: () => {}, off: () => {} };
+    doc.flushSave = async () => {
+      flushed.push('flush');
+    };
+
+    const conn = {
+      readyState: 1,
+      readOnly: true,
+      send(data) { sent.push(data); },
+    };
+    doc.conns.set(conn, new Set());
+
+    const message = new Uint8Array([messageFlushRequest]);
+    await messageListener(conn, doc, message);
+
+    assert.deepStrictEqual([], flushed, 'flushSave must not be called');
+    assert.equal(1, sent.length, 'exactly one ack message must be sent');
+
+    const decoder = decoding.createDecoder(sent[0]);
+    assert.equal(messageFlushResponse, decoding.readVarUint(decoder), 'ack type must be messageFlushResponse');
+    assert.equal(0, decoding.readVarUint(decoder), 'ok flag must be 0');
+    assert.equal('read-only', decoding.readVarString(decoder), 'error message must be included');
+  });
+
+  it('messageListener keeps a malformed message of a viewer out of a Helix document', async () => {
+    const doc = new Y.Doc();
+    doc.name = 'https://api.aem.live/o/sites/r/source/page.html';
+    doc.conns = new Map();
+    const conn = { readyState: 1, readOnly: true, send() {} };
+    doc.conns.set(conn, new Set());
+
+    await messageListener(conn, doc, new Uint8Array([0, 9]));
+
+    assert.equal(0, doc.getMap('error').size, 'other users must not see the error');
+    doc.getMap('daMetadata').set('key', 'value');
+    assert(!doc.hasClientChanged, 'the update listener must be removed');
+  });
+
   it('messageFlushRequest works when doc has no flushSave (still sends ok ack)', async () => {
     const sent = [];
 

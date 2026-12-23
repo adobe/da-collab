@@ -1656,6 +1656,47 @@ describe('Worker test suite', () => {
     assert.equal(0, missing.roomRequests.length);
   });
 
+  it('Test handleApiRequest reports the document error of a Helix doc without waiting for the status', async () => {
+    const savedTimeout = AbortSignal.timeout;
+    AbortSignal.timeout = () => savedTimeout.call(AbortSignal, 1000);
+    let aborted;
+    const hang = ({ signal }) => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => {
+        aborted = signal.reason.name;
+        reject(signal.reason);
+      });
+    });
+    try {
+      const head = new Response(null, { status: 401 });
+      const { res, roomRequests } = await connectToHelixDoc(hang, { head });
+      assert.equal(401, res.status);
+      assert.equal(0, roomRequests.length);
+      assert.equal('AbortError', aborted, 'the status request must not go on');
+    } finally {
+      AbortSignal.timeout = savedTimeout;
+    }
+  });
+
+  it('Test handleApiRequest grants no write if the status would be about another Helix doc', async () => {
+    const actions = async (path) => {
+      const { authActions } = await connectToHelixDoc(statusWith('read', 'write'), {
+        docName: `https://api.aem.live/o/sites/r/source/${path}`,
+      });
+      return authActions.split(',');
+    };
+    assert(!(await actions('docs/page.md.html')).includes('write'));
+    assert(!(await actions('docs/page.MD.html')).includes('write'));
+    assert(!(await actions('docs/page.md')).includes('write'));
+  });
+
+  it('Test handleApiRequest does not read a Helix URL as a DA source path', async () => {
+    const { calls, authActions } = await connectToHelixDoc(statusWith('read', 'write'), {
+      docName: 'https://api.aem.live/source/sites/r/docs/page.html',
+    });
+    assert.equal(1, calls.length);
+    assert(!authActions.split(',').includes('write'));
+  });
+
   it('Test handleApiRequest replaces the internal headers a client sends', async () => {
     const { authActions, roomRequests } = await connectToHelixDoc(statusWith('list', 'read'), {
       headers: { 'X-auth-actions': 'read,write', 'X-collab-room': 'https://api.aem.live/other' },
