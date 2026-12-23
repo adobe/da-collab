@@ -3952,6 +3952,67 @@ describe('Collab Test Suite', () => {
       });
     }
 
+    it('saves the edits of an author who joined a Helix document after a viewer', async () => {
+      const { ydoc, conn } = makeDoc('viewer-first');
+      conn.auth = 'viewer';
+      conn.readOnly = true;
+      ydoc.conns.set(makeConn('author'), new Set());
+      const saves = [];
+      globalThis.fetch = async (url, opts) => {
+        saves.push(opts.headers.get('Authorization'));
+        return new Response(null, { headers: { etag: '"new"' } });
+      };
+
+      const result = await persistence.put(ydoc, '<main><div><p>Edited</p></div></main>');
+
+      assert(result.ok);
+      assert.deepStrictEqual(saves, ['author']);
+    });
+
+    it('does not flush a Helix document when the last viewer leaves', async () => {
+      const { ydoc, conn } = makeDoc('viewer-leaves');
+      conn.readOnly = true;
+      let flushed = 0;
+      ydoc.flushSave = async () => {
+        flushed += 1;
+      };
+
+      await persistence.closeConn(ydoc, conn);
+
+      assert.equal(flushed, 0, 'the save would go out without a token');
+      assert.equal(conn.closed, true);
+    });
+
+    it('does not save a Helix document that is normalized for a viewer', async () => {
+      const { ydoc: named, docs } = makeDoc('viewer-normalize');
+      const { name } = named;
+      docs.delete(name);
+      const stored = '<body><main><div><h1>Title</h1><b>bold</b></div></main></body>';
+      const methods = [];
+      globalThis.fetch = async (url, opts = {}) => {
+        methods.push(opts.method ?? 'GET');
+        return new Response(stored, { headers: { etag: '"old"' } });
+      };
+      const conn = makeConn('viewer');
+      conn.readOnly = true;
+      const storage = {
+        get: async () => undefined,
+        list: async () => new Map(),
+        put: async () => {},
+        delete: async () => {},
+        deleteAll: async () => {},
+      };
+      const ydoc = await getYDoc(name, conn, {}, storage, new Map(), {});
+      opened.push({ ydoc, docs });
+      ydoc.hasClientChanged = true;
+
+      assert.notEqual(doc2aem(ydoc), stored, 'the stored HTML must differ from the collab output');
+      await ydoc.flushSave();
+      await persistence.closeConn(ydoc, conn);
+
+      assert.deepStrictEqual(methods.filter((method) => method !== 'GET' && method !== 'HEAD'), []);
+    });
+
     it('read-only Helix sessions still skip saves without requiring a write validator', async () => {
       const { ydoc, conn } = makeDoc('readonly-no-validator', null);
       conn.readOnly = true;
