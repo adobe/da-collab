@@ -89,6 +89,13 @@ export const isHelixDoc = (docName, env) => getLocalTestBackendOverride(env)?.is
   ?? docName.startsWith('https://api.aem.live/');
 
 /**
+ * True for a connection to a Helix document that may not change it.
+ * @param {WebSocket} conn - the connection
+ * @param {WSSharedDoc} doc - the document
+ */
+const isHelixViewer = (conn, doc) => conn.readOnly === true && isHelixDoc(doc.name, doc);
+
+/**
  * Resolve the content backend for a document.
  *
  * Documents under https://api.aem.live live in Helix and are reached over the
@@ -242,8 +249,8 @@ export const closeConn = async (doc, conn, skipSave = false, closeOptions = unde
         // persistence.update must also skip flushing to avoid awaiting their own save.
         // The last viewer of a Helix document has nothing to save: its edits are not accepted,
         // and without a writable connection the save would go out without a token.
-        const isHelixViewer = conn.readOnly === true && isHelixDoc(doc.name, doc);
-        if (doc.flushSave && !skipSave && !doc.discardPendingChanges && !isHelixViewer) {
+        if (doc.flushSave && !skipSave && !doc.discardPendingChanges
+          && !isHelixViewer(conn, doc)) {
           try {
             await doc.flushSave();
           } catch (err) {
@@ -1305,8 +1312,11 @@ export const messageListener = async (conn, doc, message) => {
           doc.hasClientChanged = true;
         };
         doc.on('update', onChange);
-        readSyncMessage(decoder, encoder, doc, conn.readOnly);
-        doc.off('update', onChange);
+        try {
+          readSyncMessage(decoder, encoder, doc, conn.readOnly);
+        } finally {
+          doc.off('update', onChange);
+        }
 
         // If the `encoder` only contains the type of reply message and no
         // message, there is no need to send the message. When `encoder` only
@@ -1324,6 +1334,12 @@ export const messageListener = async (conn, doc, message) => {
       case messageFlushRequest: {
         const ackEncoder = encoding.createEncoder();
         encoding.writeVarUint(ackEncoder, messageFlushResponse);
+        if (isHelixViewer(conn, doc)) {
+          encoding.writeVarUint(ackEncoder, 0); // not ok
+          encoding.writeVarString(ackEncoder, 'read-only');
+          send(doc, conn, encoding.toUint8Array(ackEncoder));
+          break;
+        }
         try {
           if (doc.flushSave) {
             await doc.flushSave();
@@ -1342,7 +1358,7 @@ export const messageListener = async (conn, doc, message) => {
     }
   } catch (err) {
     logError(err, '[docroom] messageListener - Message', err.stack, err);
-    if (!isExpectedPlatformEvent(err)) {
+    if (!isExpectedPlatformEvent(err) && !isHelixViewer(conn, doc)) {
       showError(doc, err);
     }
   }

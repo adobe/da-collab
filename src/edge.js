@@ -174,16 +174,21 @@ const HELIX_STATUS_TIMEOUT = 10000;
  * Get the status URL of a Helix document. Helix source responses don't report what the
  * user may do; the status of the document's web path has it as `preview.permissions`.
  * @param {string} docName - the document URL
- * @returns {string | undefined} the status URL, or undefined if this is no source document
+ * @returns {string | undefined} the status URL, or undefined if the document has none
  */
 function getHelixStatusUrl(docName) {
-  const { origin, pathname } = new URL(docName);
-  const match = toHelixPath(pathname).match(/^(\/[^/]+\/sites\/[^/]+)\/source(\/.*)$/);
+  const { origin, hostname, pathname } = new URL(docName);
+  const helixPath = hostname === 'api.aem.live' ? pathname : toHelixPath(pathname);
+  const match = helixPath.match(/^(\/[^/]+\/sites\/[^/]+)\/source(\/.*)$/);
   if (!match) {
     return undefined;
   }
   const [, site, path] = match;
   const webPath = path.replace(/\/index\.html$/, '/').replace(/\.html$/, '');
+  // The status of /page.md is the one of /page.
+  if (/\.md$/i.test(webPath)) {
+    return undefined;
+  }
   return `${origin}${site}/status${webPath}`;
 }
 
@@ -246,19 +251,22 @@ export async function handleApiRequest(request, env) {
     const timingBeforeDaAdminHead = Date.now();
     const backend = getBackend(docName, env);
     const statusUrl = isHelixDoc(docName, env) ? getHelixStatusUrl(docName) : undefined;
-    const [docReq, statusReq] = await Promise.all([
-      backend.fetch(docName, opts),
-      statusUrl && backend.fetch(statusUrl, {
-        headers: opts.headers,
-        signal: AbortSignal.timeout(HELIX_STATUS_TIMEOUT),
-      }),
-    ]);
+    const docPromise = backend.fetch(docName, opts);
+    const statusAbort = new AbortController();
+    const statusPromise = statusUrl && backend.fetch(statusUrl, {
+      headers: opts.headers,
+      signal: AbortSignal.any([statusAbort.signal, AbortSignal.timeout(HELIX_STATUS_TIMEOUT)]),
+    });
+    // The status can fail while the document is still loading, or not be needed at all.
+    statusPromise?.catch(() => {});
+    const docReq = await docPromise;
+    if (!docReq.ok) {
+      statusAbort.abort();
+    }
     // Without a confirmed answer the client has to reconnect: a read-only connection
     // would drop the edits of an author, a writable one would accept those of a viewer.
-    const initialReq = docReq.ok && statusReq ? statusReq : docReq;
-    if (!docReq.ok) {
-      statusReq?.body?.cancel();
-    }
+    const statusReq = docReq.ok ? await statusPromise : undefined;
+    const initialReq = statusReq ?? docReq;
 
     timingDaAdminHeadDuration = Date.now() - timingBeforeDaAdminHead;
 
