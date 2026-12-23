@@ -3470,6 +3470,31 @@ describe('Collab Test Suite', () => {
     }
   });
 
+  it('persistence.update keeps edits of a Helix doc pending while only read-only connections are left', async () => {
+    const savedFetch = globalThis.fetch;
+    globalThis.fetch = async () => assert.fail('must not save with a read-only connection');
+    const docName = 'https://api.aem.live/o/sites/r/source/viewer-left.html';
+    const stored = '<body><header></header><main><div><p>stored</p></div></main><footer></footer></body>';
+    const lastsync = [];
+    const ydoc = new WSSharedDoc(docName);
+    ydoc.etag = '"stored"';
+    ydoc.storage = { put: async (...args) => lastsync.push(args) };
+    ydoc.conns.set({
+      auth: 'viewer', readOnly: true, readyState: 1, send() {},
+    }, new Set());
+    aem2doc('<body><header></header><main><div><p>edit of an author who left</p></div></main><footer></footer></body>', ydoc);
+    ydoc.hasClientChanged = true;
+    try {
+      const result = await persistence.update(ydoc, stored, docName);
+      assert.equal(result, stored, 'the stored content must stay the baseline of the next save');
+      assert.deepStrictEqual(lastsync, [], 'an unsaved edit must not become the restore anchor');
+    } finally {
+      globalThis.fetch = savedFetch;
+      ydoc.conns.clear();
+      ydoc.destroy();
+    }
+  });
+
   it('persistence.put for a da-admin doc uses FormData and omits Content-Type', async () => {
     const calls = [];
     const daadmin = {
