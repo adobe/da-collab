@@ -1573,7 +1573,9 @@ describe('Worker test suite', () => {
     }
   }
 
-  const statusWith = (...permissions) => () => Response.json({ preview: { status: 200, permissions } });
+  const statusWith = (...permissions) => () => Response.json({
+    preview: { status: 200, permissions },
+  });
 
   it('Test handleApiRequest takes the actions of a Helix doc from the status of the user', async () => {
     const author = await connectToHelixDoc(statusWith('delete', 'list', 'read', 'write'));
@@ -1614,7 +1616,10 @@ describe('Worker test suite', () => {
     assert.equal(429, limited.res.status);
     assert.equal(0, limited.roomRequests.length);
 
-    const unavailable = await connectToHelixDoc(() => new Response(null, { status: 503, headers: { 'x-error': 'backend down' } }));
+    const unavailable = await connectToHelixDoc(() => new Response(null, {
+      status: 503,
+      headers: { 'x-error': 'backend down' },
+    }));
     assert.equal(503, unavailable.res.status);
     assert.equal('backend down', unavailable.res.headers.get('x-error'));
     assert.equal(0, unavailable.roomRequests.length);
@@ -1632,9 +1637,10 @@ describe('Worker test suite', () => {
       return savedTimeout.call(AbortSignal, 1);
     };
     try {
-      const { res, roomRequests } = await connectToHelixDoc(({ signal }) => new Promise((_, reject) => {
+      const hang = ({ signal }) => new Promise((_, reject) => {
         signal.addEventListener('abort', () => reject(signal.reason));
-      }));
+      });
+      const { res, roomRequests } = await connectToHelixDoc(hang);
       assert.equal(500, res.status);
       assert.equal(0, roomRequests.length);
       assert.deepStrictEqual(timeouts, [10000]);
@@ -1737,7 +1743,9 @@ describe('Worker test suite', () => {
       // the attachment restores the actions after hibernation
       assert.deepStrictEqual(attachCalled, [
         { docName: 'https://api.aem.live/o/sites/r/source/p.html', auth: 'au-helix', authActions: 'list,read' },
-        { docName: 'https://api.aem.live/o/sites/r/source/p.html', auth: 'au-helix', authActions: 'delete,list,read,write' },
+        {
+          docName: 'https://api.aem.live/o/sites/r/source/p.html', auth: 'au-helix', authActions: 'delete,list,read,write',
+        },
       ]);
     } finally {
       DocRoom.newWebSocketPair = savedNWSP;

@@ -13,7 +13,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import {
   getBackend, handleWebSocketClose, handleWebSocketMessage,
-  invalidateFromAdmin, isHelixDoc, logError, setupWSConnection,
+  invalidateFromAdmin, isHelixDoc, logError, setupWSConnection, toHelixPath,
 } from './shareddoc.js';
 
 /**
@@ -168,6 +168,25 @@ export function wsAuthFailureResponse(reqHeaders, code, reason) {
   return new Response(null, { status: 101, headers: respHeaders, webSocket: client });
 }
 
+const HELIX_STATUS_TIMEOUT = 10000;
+
+/**
+ * Get the status URL of a Helix document. Helix source responses don't report what the
+ * user may do; the status of the document's web path has it as `preview.permissions`.
+ * @param {string} docName - the document URL
+ * @returns {string | undefined} the status URL, or undefined if this is no source document
+ */
+function getHelixStatusUrl(docName) {
+  const { origin, pathname } = new URL(docName);
+  const match = toHelixPath(pathname).match(/^(\/[^/]+\/sites\/[^/]+)\/source(\/.*)$/);
+  if (!match) {
+    return undefined;
+  }
+  const [, site, path] = match;
+  const webPath = path.replace(/\/index\.html$/, '/').replace(/\.html$/, '');
+  return `${origin}${site}/status${webPath}`;
+}
+
 /**
  * This is where the requests for the worker come in. They can either be pure API requests or
  * requests to set up a session with a Durable Object through a Yjs WebSocket.
@@ -225,7 +244,21 @@ export async function handleApiRequest(request, env) {
     }
 
     const timingBeforeDaAdminHead = Date.now();
-    const initialReq = await getBackend(docName, env).fetch(docName, opts);
+    const backend = getBackend(docName, env);
+    const statusUrl = isHelixDoc(docName, env) ? getHelixStatusUrl(docName) : undefined;
+    const [docReq, statusReq] = await Promise.all([
+      backend.fetch(docName, opts),
+      statusUrl && backend.fetch(statusUrl, {
+        headers: opts.headers,
+        signal: AbortSignal.timeout(HELIX_STATUS_TIMEOUT),
+      }),
+    ]);
+    // Without a confirmed answer the client has to reconnect: a read-only connection
+    // would drop the edits of an author, a writable one would accept those of a viewer.
+    const initialReq = docReq.ok && statusReq ? statusReq : docReq;
+    if (!docReq.ok) {
+      statusReq?.body?.cancel();
+    }
 
     timingDaAdminHeadDuration = Date.now() - timingBeforeDaAdminHead;
 
@@ -254,10 +287,14 @@ export async function handleApiRequest(request, env) {
     }
 
     // this seems to be required by CloudFlare to consider the request as completed
-    await initialReq.text();
+    const body = await initialReq.text();
 
-    const daActions = initialReq.headers.get('X-da-actions') ?? '';
-    [, authActions] = daActions.split('=');
+    if (statusReq) {
+      authActions = JSON.parse(body).preview?.permissions?.join();
+    } else {
+      const daActions = initialReq.headers.get('X-da-actions') ?? '';
+      [, authActions] = daActions.split('=');
+    }
   } catch (err) {
     logError(err, `[worker] Unable to handle API request ${docName}`, err);
     return new Response('unable to get resource', { status: 500, headers: { 'x-error': err.message } });
@@ -277,16 +314,16 @@ export async function handleApiRequest(request, env) {
     const roomObject = env.rooms.get(id);
     const timingDocRoomGetDuration = Date.now() - timingBeforeDocRoomGet;
 
-    const headers = [...request.headers,
-      ['X-collab-room', docName],
-      ['X-timing-start', timingStartTime],
-      ['X-timing-da-admin-head-duration', timingDaAdminHeadDuration],
-      ['X-timing-docroom-get-duration', timingDocRoomGetDuration],
-      ['X-auth-actions', authActions],
-    ];
+    // Replace these headers: the room must not see values a client sent itself.
+    const headers = new Headers(request.headers);
+    headers.set('X-collab-room', docName);
+    headers.set('X-timing-start', timingStartTime);
+    headers.set('X-timing-da-admin-head-duration', timingDaAdminHeadDuration);
+    headers.set('X-timing-docroom-get-duration', timingDocRoomGetDuration);
+    headers.set('X-auth-actions', authActions);
 
     if (auth) {
-      headers.push(['Authorization', auth]);
+      headers.set('Authorization', auth);
     }
     const createRequest = () => new Request(new URL(docName), { headers });
     // Send the request to the Durable Object. The `fetch()` method of a Durable Object stub has the
@@ -424,12 +461,7 @@ export class DocRoom extends DurableObject {
         return new Response('expected docName', { status: 400 });
       }
 
-      // Helix does not yet report auth actions, so grant collaborators
-      // read,write; otherwise honour what da-admin reported.
-      // TODO: remove the isHelixDoc branch once Helix reports auth actions.
-      const authActions = isHelixDoc(docName, this.env)
-        ? 'read,write'
-        : request.headers.get('X-auth-actions') ?? '';
+      const authActions = request.headers.get('X-auth-actions') ?? '';
 
       // To accept the WebSocket request, we create a WebSocketPair (which is like a socketpair,
       // i.e. two WebSockets that talk to each other), we return one end of the pair in the

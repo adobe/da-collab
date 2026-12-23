@@ -3959,7 +3959,7 @@ describe('Collab Test Suite', () => {
 
       assert.deepStrictEqual(
         await persistence.put(ydoc, '<main><div><p>Read-only content</p></div></main>'),
-        { ok: true },
+        { ok: true, skipped: true },
       );
     });
 

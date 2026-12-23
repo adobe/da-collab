@@ -585,7 +585,7 @@ export const persistence = {
     if (allReadOnly) {
       // eslint-disable-next-line no-console
       console.log('[docroom] All connections are read only, not storing');
-      return { ok: true };
+      return isHelix ? { ok: true, skipped: true } : { ok: true };
     }
 
     const storedEtag = isHelix ? normalizeEtag(ydoc.etag) : null;
@@ -807,7 +807,14 @@ export const persistence = {
 
       if (current !== content) {
         // Only store the document if it was actually changed.
-        const { ok, status, statusText } = await persistence.put(ydoc, content);
+        const {
+          ok, status, statusText, skipped,
+        } = await persistence.put(ydoc, content);
+
+        if (skipped) {
+          // Not stored: keep the edits in the worker storage until a writable connection saves.
+          return current;
+        }
 
         if (!ok) {
           if (status === 412 && isHelix) {
