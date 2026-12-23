@@ -240,7 +240,10 @@ export const closeConn = async (doc, conn, skipSave = false, closeOptions = unde
       if (doc.conns.size === 0) {
         // External changes must discard pending edits. Re-entrant closes from
         // persistence.update must also skip flushing to avoid awaiting their own save.
-        if (doc.flushSave && !skipSave && !doc.discardPendingChanges) {
+        // The last viewer of a Helix document has nothing to save: its edits are not accepted,
+        // and without a writable connection the save would go out without a token.
+        const isHelixViewer = conn.readOnly === true && isHelixDoc(doc.name, doc);
+        if (doc.flushSave && !skipSave && !doc.discardPendingChanges && !isHelixViewer) {
           try {
             await doc.flushSave();
           } catch (err) {
