@@ -588,7 +588,7 @@ export const persistence = {
     if (allReadOnly) {
       // eslint-disable-next-line no-console
       console.log('[docroom] All connections are read only, not storing');
-      return isHelix ? { ok: true, skipped: true } : { ok: true };
+      return { ok: true, skipped: isHelix };
     }
 
     const storedEtag = isHelix ? normalizeEtag(ydoc.etag) : null;

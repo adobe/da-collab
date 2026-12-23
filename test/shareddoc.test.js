@@ -3983,7 +3983,7 @@ describe('Collab Test Suite', () => {
       assert.equal(conn.closed, true);
     });
 
-    it('does not save a Helix document that is normalized for a viewer', async () => {
+    it('does not save a Helix document that changes while only a viewer is connected', async () => {
       const { ydoc: named, docs } = makeDoc('viewer-normalize');
       const { name } = named;
       docs.delete(name);
@@ -4004,9 +4004,9 @@ describe('Collab Test Suite', () => {
       };
       const ydoc = await getYDoc(name, conn, {}, storage, new Map(), {});
       opened.push({ ydoc, docs });
+      aem2doc('<body><main><div><p>changed</p></div></main></body>', ydoc);
       ydoc.hasClientChanged = true;
 
-      assert.notEqual(doc2aem(ydoc), stored, 'the stored HTML must differ from the collab output');
       await ydoc.flushSave();
       await persistence.closeConn(ydoc, conn);
 
