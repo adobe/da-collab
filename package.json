@@ -34,13 +34,13 @@
     "esmock": "3.0.0",
     "graceful-fs": "4.2.12",
     "husky": "9.1.7",
-    "lint-staged": "17.6.2",
+    "lint-staged": "17.7.0",
     "mocha": "^12.0.0",
     "mocha-junit-reporter": "2.2.1",
     "mocha-multi-reporters": "1.5.2",
-    "semantic-release": "26.0.1",
+    "semantic-release": "26.0.2",
     "semantic-release-slack-bot": "4.0.2",
-    "wrangler": "4.169.0"
+    "wrangler": "4.173.1"
   },
   "dependencies": {
     "@adobe/da-parser": "^2.2.1",
