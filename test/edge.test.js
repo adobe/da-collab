@@ -1535,6 +1535,176 @@ describe('Worker test suite', () => {
     }
   });
 
+  const HELIX_DOC = 'https://api.aem.live/o/sites/r/source/docs/page.html';
+
+  async function connectToHelixDoc(status, {
+    docName = HELIX_DOC, headers = {}, head = new Response(null, { status: 200 }), env = {},
+  } = {}) {
+    const savedFetch = globalThis.fetch;
+    const calls = [];
+    globalThis.fetch = async (url, opts) => {
+      calls.push({ url, method: opts.method ?? 'GET', auth: opts.headers?.get('Authorization') });
+      return opts.method === 'HEAD' ? head : status(opts);
+    };
+    const roomRequests = [];
+    const rooms = {
+      idFromName(nm) { return `id${hash(nm)}`; },
+      get() {
+        return {
+          fetch(req) {
+            roomRequests.push(req);
+            return new Response(null, { status: 306 });
+          },
+        };
+      },
+    };
+    try {
+      const req = {
+        url: `http://do.re.mi/${docName}`,
+        headers: new Headers({ 'sec-websocket-protocol': 'yjs,user-token', ...headers }),
+      };
+      const res = await handleApiRequest(req, { rooms, daadmin: {}, ...env });
+      const authActions = roomRequests[0]?.headers.get('X-auth-actions');
+      return {
+        res, calls, authActions, roomRequests,
+      };
+    } finally {
+      globalThis.fetch = savedFetch;
+    }
+  }
+
+  const statusWith = (...permissions) => () => Response.json({
+    preview: { status: 200, permissions },
+  });
+
+  it('Test handleApiRequest takes the actions of a Helix doc from the status of the user', async () => {
+    const author = await connectToHelixDoc(statusWith('delete', 'list', 'read', 'write'));
+    assert.equal(306, author.res.status);
+    assert.equal('delete,list,read,write', author.authActions);
+    assert.deepStrictEqual(author.calls, [
+      { url: HELIX_DOC, method: 'HEAD', auth: 'Bearer user-token' },
+      { url: 'https://api.aem.live/o/sites/r/status/docs/page', method: 'GET', auth: 'Bearer user-token' },
+    ]);
+
+    const viewer = await connectToHelixDoc(statusWith('list', 'read'));
+    assert.equal(306, viewer.res.status);
+    assert.equal('list,read', viewer.authActions);
+  });
+
+  it('Test handleApiRequest requests the status of the web path', async () => {
+    const statusUrl = async (docName, env) => {
+      const { calls } = await connectToHelixDoc(statusWith('read'), { docName, env });
+      return calls[1].url;
+    };
+    assert.equal(await statusUrl('https://api.aem.live/o/sites/r/source/index.html'), 'https://api.aem.live/o/sites/r/status/');
+    assert.equal(await statusUrl('https://api.aem.live/o/sites/r/source/docs/index.html'), 'https://api.aem.live/o/sites/r/status/docs/');
+    assert.equal(await statusUrl('https://api.aem.live/o/sites/r/source/docs/data.json'), 'https://api.aem.live/o/sites/r/status/docs/data.json');
+    assert.equal(
+      await statusUrl('https://admin.da.live/source/o/r/docs/page.html', { IS_HELIX: 'local' }),
+      'http://localhost:3000/o/sites/r/status/docs/page',
+    );
+  });
+
+  it('Test handleApiRequest grants no actions when the status has no preview permissions', async () => {
+    const forbidden = await connectToHelixDoc(() => Response.json({ preview: { status: 403, error: 'forbidden' } }));
+    assert.equal(306, forbidden.res.status);
+    assert(!forbidden.authActions.split(',').includes('write'));
+  });
+
+  it('Test handleApiRequest does not connect a Helix doc without a confirmed answer', async () => {
+    const limited = await connectToHelixDoc(() => new Response(null, { status: 429 }));
+    assert.equal(429, limited.res.status);
+    assert.equal(0, limited.roomRequests.length);
+
+    const unavailable = await connectToHelixDoc(() => new Response(null, {
+      status: 503,
+      headers: { 'x-error': 'backend down' },
+    }));
+    assert.equal(503, unavailable.res.status);
+    assert.equal('backend down', unavailable.res.headers.get('x-error'));
+    assert.equal(0, unavailable.roomRequests.length);
+
+    const invalid = await connectToHelixDoc(() => new Response('<html>'));
+    assert.equal(500, invalid.res.status);
+    assert.equal(0, invalid.roomRequests.length);
+  });
+
+  it('Test handleApiRequest does not wait forever for the status of a Helix doc', async () => {
+    const savedTimeout = AbortSignal.timeout;
+    const timeouts = [];
+    AbortSignal.timeout = (ms) => {
+      timeouts.push(ms);
+      return savedTimeout.call(AbortSignal, 1);
+    };
+    try {
+      const hang = ({ signal }) => new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason));
+      });
+      const { res, roomRequests } = await connectToHelixDoc(hang);
+      assert.equal(500, res.status);
+      assert.equal(0, roomRequests.length);
+      assert.deepStrictEqual(timeouts, [10000]);
+    } finally {
+      AbortSignal.timeout = savedTimeout;
+    }
+  });
+
+  it('Test handleApiRequest reports the document error of a Helix doc before the status', async () => {
+    const head = new Response(null, { status: 404 });
+    const missing = await connectToHelixDoc(statusWith('read', 'write'), { head });
+    assert.equal(404, missing.res.status);
+    assert.equal(0, missing.roomRequests.length);
+  });
+
+  it('Test handleApiRequest reports the document error of a Helix doc without waiting for the status', async () => {
+    const savedTimeout = AbortSignal.timeout;
+    AbortSignal.timeout = () => savedTimeout.call(AbortSignal, 1000);
+    let aborted;
+    const hang = ({ signal }) => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => {
+        aborted = signal.reason.name;
+        reject(signal.reason);
+      });
+    });
+    try {
+      const head = new Response(null, { status: 401 });
+      const { res, roomRequests } = await connectToHelixDoc(hang, { head });
+      assert.equal(401, res.status);
+      assert.equal(0, roomRequests.length);
+      assert.equal('AbortError', aborted, 'the status request must not go on');
+    } finally {
+      AbortSignal.timeout = savedTimeout;
+    }
+  });
+
+  it('Test handleApiRequest grants no write if the status would be about another Helix doc', async () => {
+    const actions = async (path) => {
+      const { authActions } = await connectToHelixDoc(statusWith('read', 'write'), {
+        docName: `https://api.aem.live/o/sites/r/source/${path}`,
+      });
+      return authActions.split(',');
+    };
+    assert(!(await actions('docs/page.md.html')).includes('write'));
+    assert(!(await actions('docs/page.MD.html')).includes('write'));
+    assert(!(await actions('docs/page.md')).includes('write'));
+  });
+
+  it('Test handleApiRequest does not read a Helix URL as a DA source path', async () => {
+    const { calls, authActions } = await connectToHelixDoc(statusWith('read', 'write'), {
+      docName: 'https://api.aem.live/source/sites/r/docs/page.html',
+    });
+    assert.equal(1, calls.length);
+    assert(!authActions.split(',').includes('write'));
+  });
+
+  it('Test handleApiRequest replaces the internal headers a client sends', async () => {
+    const { authActions, roomRequests } = await connectToHelixDoc(statusWith('list', 'read'), {
+      headers: { 'X-auth-actions': 'read,write', 'X-collab-room': 'https://api.aem.live/other' },
+    });
+    assert.equal('list,read', authActions);
+    assert.equal(HELIX_DOC, roomRequests[0].headers.get('X-collab-room'));
+  });
+
   it('Test handleApiRequest routes a da-admin HEAD through the daadmin binding', async () => {
     const savedFetch = globalThis.fetch;
     globalThis.fetch = async () => {
@@ -1580,7 +1750,7 @@ describe('Worker test suite', () => {
     assert.equal(404, res.status, 'Only api.aem.live (with trailing slash) is whitelisted');
   });
 
-  it('Test DocRoom fetch forces read,write authActions for an api.aem.live doc', async () => {
+  it('Test DocRoom fetch honours X-auth-actions for an api.aem.live doc', async () => {
     const savedNWSP = DocRoom.newWebSocketPair;
     const savedBS = persistence.bindState;
 
@@ -1588,39 +1758,36 @@ describe('Worker test suite', () => {
       persistence.bindState = async () => new Map();
 
       const attachCalled = [];
-      const wsp1 = {
-        serializeAttachment(data) { attachCalled.push(data); },
-        close() {},
+      const connect = async (authActions) => {
+        const server = {
+          serializeAttachment(data) { attachCalled.push(data); },
+          close() {},
+        };
+        DocRoom.newWebSocketPair = () => [{}, server];
+        const headers = new Headers({
+          Upgrade: 'websocket',
+          Authorization: 'au-helix',
+          'X-collab-room': 'https://api.aem.live/o/sites/r/source/p.html',
+          'X-auth-actions': authActions,
+        });
+        const dr = new DocRoom(makeCtx(null), { daadmin: {} });
+        const resp = await dr.fetch({ headers, url: 'http://localhost:4711/' }, {}, 306);
+        assert.equal(306, resp.status);
+        return server;
       };
-      DocRoom.newWebSocketPair = () => [{}, wsp1];
 
-      const dr = new DocRoom(makeCtx(null), { daadmin: {} });
-      const headers = new Headers({
-        Upgrade: 'websocket',
-        Authorization: 'au-helix',
-        'X-collab-room': 'https://api.aem.live/o/r/p.html',
-        // Empty X-auth-actions would normally mark the conn read-only; for a
-        // Helix doc the backend's read,write default must override it.
-        'X-auth-actions': '',
-      });
-      const req = { headers, url: 'http://localhost:4711/' };
-      const resp = await dr.fetch(req, {}, 306);
+      const viewer = await connect('list,read');
+      const author = await connect('delete,list,read,write');
 
-      assert.equal(306, resp.status);
-      assert.equal(1, attachCalled.length);
-      assert.equal('https://api.aem.live/o/r/p.html', attachCalled[0].docName);
-      assert.equal('au-helix', attachCalled[0].auth);
-      assert.equal(
-        'read,write',
-        attachCalled[0].authActions,
-        'Helix backend must force read,write authActions until Helix reports them',
-      );
-      assert.equal(
-        false,
-        Object.prototype.hasOwnProperty.call(attachCalled[0], 'isHelix'),
-        'attachment must no longer carry an isHelix field',
-      );
-      assert.notEqual(true, wsp1.readOnly, 'must not be marked readOnly when the backend forces write');
+      assert.equal(true, viewer.readOnly, 'a connection without write must be marked readOnly');
+      assert.notEqual(true, author.readOnly, 'a connection with write must not be marked readOnly');
+      // the attachment restores the actions after hibernation
+      assert.deepStrictEqual(attachCalled, [
+        { docName: 'https://api.aem.live/o/sites/r/source/p.html', auth: 'au-helix', authActions: 'list,read' },
+        {
+          docName: 'https://api.aem.live/o/sites/r/source/p.html', auth: 'au-helix', authActions: 'delete,list,read,write',
+        },
+      ]);
     } finally {
       DocRoom.newWebSocketPair = savedNWSP;
       persistence.bindState = savedBS;
