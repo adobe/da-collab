@@ -18,6 +18,11 @@ import {
   aem2doc, doc2aem, json2doc, doc2json,
 } from '@adobe/da-parser';
 import debounce from './debounce.js';
+import {
+  adoptStoredMedia, buildStoredMediaMap, collectImageSrcs, collectStoredImageSrcs,
+  MEDIA_ADOPT_ORIGIN, restoreImageAssetSrcs, serializeImageAssetSrcs,
+} from './adopt-media.js';
+import { prepareHelixSave } from './project3s-save.js';
 
 const wsReadyStateConnecting = 0;
 const wsReadyStateOpen = 1;
@@ -192,7 +197,8 @@ const toCollabHtml = (html) => {
   const scratch = new Y.Doc();
   try {
     aem2doc(html, scratch);
-    return doc2aem(scratch);
+    restoreImageAssetSrcs(scratch, html);
+    return serializeImageAssetSrcs(doc2aem(scratch), scratch);
   } catch {
     return html;
   } finally {
@@ -224,9 +230,39 @@ function getDocType(docName) {
  * @param {object} [closeOptions] - optional WebSocket close code and reason.
  */
 export const closeConn = async (doc, conn, skipSave = false, closeOptions = undefined) => {
+  let capturedUsedClosingAuth;
   try {
     if (doc.conns.has(conn)) {
       const controlledIds = doc.conns.get(conn);
+      const connectionKeys = typeof doc.conns.keys === 'function'
+        ? Array.from(doc.conns.keys())
+        : [];
+      const remainingWritablePeer = connectionKeys.some(
+        (peer) => peer !== conn && peer.readOnly !== true,
+      );
+      if (skipSave) {
+        // Re-entrant closes follow an already-handled save and must not leave auth
+        // behind for read-only peers to use.
+        const capturedClosingAuth = doc.closingAuth;
+        // eslint-disable-next-line no-param-reassign
+        if (doc.closingAuth === capturedClosingAuth) {
+          delete doc.closingAuth;
+        }
+      } else if (conn.readOnly !== true && conn.auth && !remainingWritablePeer) {
+        // Keep the final writable connection's auth available to the close flush,
+        // even when read-only peers remain connected.
+        // eslint-disable-next-line no-param-reassign
+        doc.closingAuth = { auth: conn.auth, owner: Symbol('closing') };
+        capturedUsedClosingAuth = doc.closingAuth;
+      } else if (remainingWritablePeer) {
+        // A writable peer is now the active writer. Never retain stale close auth.
+        const capturedClosingAuth = doc.closingAuth;
+        if (capturedClosingAuth !== undefined
+          && doc.closingAuth === capturedClosingAuth) {
+          // eslint-disable-next-line no-param-reassign
+          delete doc.closingAuth;
+        }
+      }
       doc.conns.delete(conn);
       try {
         awarenessProtocol.removeAwarenessStates(doc.awareness, Array.from(controlledIds), null);
@@ -237,16 +273,31 @@ export const closeConn = async (doc, conn, skipSave = false, closeOptions = unde
         /* c8 ignore end */
       }
 
-      if (doc.conns.size === 0) {
-        // External changes must discard pending edits. Re-entrant closes from
-        // persistence.update must also skip flushing to avoid awaiting their own save.
-        if (doc.flushSave && !skipSave && !doc.discardPendingChanges) {
-          try {
+      const remainingKeys = typeof doc.conns.keys === 'function'
+        ? Array.from(doc.conns.keys())
+        : [];
+      const writablePeersRemain = remainingKeys.some(
+        (peer) => peer.readOnly !== true,
+      );
+      if (!writablePeersRemain) {
+        try {
+          // External changes must discard pending edits. Re-entrant closes from
+          // persistence.update must also skip flushing to avoid awaiting their own save.
+          // Read-only peers are allowed to remain while the final writer's close flush runs.
+          if (doc.flushSave && !skipSave && !doc.discardPendingChanges) {
             await doc.flushSave();
-          } catch (err) {
-            logError(err, '[docroom] Failed to flush on last connection close', doc.name, err);
+          }
+        } catch (err) {
+          logError(err, '[docroom] Failed to flush on last writable connection close', doc.name, err);
+        } finally {
+          if (capturedUsedClosingAuth !== undefined
+            && doc.closingAuth === capturedUsedClosingAuth) {
+            // eslint-disable-next-line no-param-reassign
+            delete doc.closingAuth;
           }
         }
+      }
+      if (doc.conns.size === 0) {
         const duration = conn.connectedAt ? Date.now() - conn.connectedAt : 0;
         // eslint-disable-next-line no-console
         console.log('[docroom] Last connection closed', doc.name, `duration: ${duration}ms`, `unsaved: ${!!doc.hasClientChanged}`);
@@ -455,6 +506,203 @@ const getEtagCheckDelay = (res) => {
   return limit > 0 && rate >= limit / 2 ? ETAG_CHECK_BUSY_DELAY : 0;
 };
 
+function clearClosingAuthIfCurrent(ydoc, captured) {
+  if (captured !== undefined && ydoc.closingAuth === captured) {
+    // eslint-disable-next-line no-param-reassign
+    delete ydoc.closingAuth;
+  }
+}
+
+function resolvePutAuthorization(ydoc, isHelix) {
+  const captured = ydoc.closingAuth;
+  const keys = Array.from(ydoc.conns.keys());
+  const writable = keys.filter((con) => con.readOnly !== true);
+  if (writable.length > 0) {
+    clearClosingAuthIfCurrent(ydoc, captured);
+    const authorization = isHelix
+      ? writable[0].auth
+      : [...new Set(writable.map((con) => con.auth))].join(',');
+    return { authorization, capturedClosingAuth: captured };
+  }
+  if (captured?.auth) {
+    return { authorization: captured.auth, capturedClosingAuth: captured };
+  }
+  return { authorization: undefined, capturedClosingAuth: captured };
+}
+
+async function preparePutRequest(ydoc, backend, content, isHelix, isJson, authorization) {
+  const prepared = isHelix && !isJson
+    ? await prepareHelixSave({
+      docName: ydoc.name,
+      html: content,
+      authorization,
+      fetchFn: globalThis.fetch,
+    })
+    : { html: content, headers: {}, deliveryHost: null };
+  const mimeType = isJson ? 'application/json' : 'text/html';
+  const body = backend.putReqData(prepared.html, mimeType);
+  return { prepared, body };
+}
+
+function beginHelixPut(ydoc, isHelix) {
+  if (isHelix) {
+    // eslint-disable-next-line no-param-reassign
+    ydoc.saveGeneration = (ydoc.saveGeneration ?? 0) + 1;
+    // eslint-disable-next-line no-param-reassign
+    ydoc.pendingPuts = (ydoc.pendingPuts ?? 0) + 1;
+  }
+}
+
+function endHelixPut(ydoc, isHelix) {
+  if (isHelix) {
+    // eslint-disable-next-line no-param-reassign
+    ydoc.pendingPuts -= 1;
+  }
+}
+
+function finalizePutResponse(ydoc, response, isHelix, authorization, prepared) {
+  const {
+    ok, status, statusText, body, headers,
+  } = response;
+  if (ok && isHelix) {
+    const etag = headers.get('etag');
+    // eslint-disable-next-line no-param-reassign
+    ydoc.etag = normalizeEtag(etag);
+    // eslint-disable-next-line no-param-reassign
+    ydoc.etagUnverified = !etag;
+    if (!etag) {
+      // eslint-disable-next-line no-console
+      console.warn('[docroom] Helix save response missing ETag; protected saves require a reload', ydoc.name);
+    }
+  }
+  if (body) {
+    body.cancel();
+  }
+  return {
+    ok,
+    status,
+    statusText,
+    ...(isHelix ? {
+      etag: normalizeEtag(headers.get('etag')),
+      authorization,
+      deliveryHost: prepared.deliveryHost,
+    } : {}),
+  };
+}
+
+function needsMediaAdoption(images, deliveryHost) {
+  return images?.some(({ assetSrc, src }) => typeof src === 'string'
+    && src !== 'about:error'
+    && ((assetSrc && !src.startsWith('./media_'))
+      || (deliveryHost && src.startsWith(`https://${deliveryHost}/adobe/assets/`))));
+}
+
+async function adoptSavedMedia(
+  ydoc,
+  docName,
+  content,
+  etag,
+  authorization,
+  postedImages,
+  deliveryHost,
+) {
+  let response;
+  try {
+    const options = {};
+    if (authorization !== undefined) {
+      options.headers = new Headers({ Authorization: authorization });
+    }
+    response = await getBackend(docName, ydoc).fetch(docName, options);
+    if (response.status !== 200
+      || normalizeEtag(response.headers.get('etag')) !== normalizeEtag(etag)) {
+      // eslint-disable-next-line no-console
+      console.warn('[docroom] Media adoption skipped, status:', response.status);
+      if (response && !response.bodyUsed) {
+        response.body?.cancel().catch(() => {});
+      }
+      return content;
+    }
+
+    const storedImages = collectStoredImageSrcs(await response.text());
+    const mediaMap = buildStoredMediaMap(postedImages, storedImages, { deliveryHost });
+    if (mediaMap.byAssetSrc.size === 0 && mediaMap.bySrc.size === 0) {
+      return content;
+    }
+
+    adoptStoredMedia(ydoc, mediaMap);
+    const savedDoc = new Y.Doc();
+    try {
+      aem2doc(content, savedDoc);
+      restoreImageAssetSrcs(savedDoc, content);
+      adoptStoredMedia(savedDoc, mediaMap);
+      return serializeImageAssetSrcs(doc2aem(savedDoc), savedDoc);
+    } finally {
+      savedDoc.destroy();
+    }
+  } catch {
+    // eslint-disable-next-line no-console
+    console.warn('[docroom] Media adoption skipped, status:', response?.status ?? 'unknown');
+    if (response && !response.bodyUsed) {
+      response.body?.cancel().catch(() => {});
+    }
+    return content;
+  }
+}
+
+async function handleUpdatePutFailure(ydoc, result, docName, isHelix) {
+  const { status, statusText } = result;
+  if (status === 412 && isHelix) {
+    const conflict = new Error('412 - Helix document changed externally; reloading the document');
+    // eslint-disable-next-line no-param-reassign
+    ydoc.lastSaveError = conflict;
+    // eslint-disable-next-line no-console
+    console.warn('[docroom] Helix version conflict', docName, conflict.message);
+    showError(ydoc, conflict);
+    await invalidateFromAdmin(docName, true);
+    return { conflict: true, closeAll: false, error: null };
+  }
+  if (status === 412 && ydoc.storage) {
+    try {
+      await ydoc.storage.deleteAll();
+      // eslint-disable-next-line no-console
+      console.log('[docroom] Cleaned worker storage after 412 (document deleted)');
+    } catch (storageErr) {
+      // eslint-disable-next-line no-console
+      console.error('[docroom] Failed to clean storage', storageErr);
+    }
+  }
+  return {
+    conflict: false,
+    closeAll: status === 401 || status === 403 || status === 412,
+    error: new Error(`${status} - ${statusText}`),
+  };
+}
+
+function logUpdateError(err, docName, isHelix, ydoc) {
+  if (isHelix) {
+    // eslint-disable-next-line no-param-reassign
+    ydoc.lastSaveError = err;
+  }
+  if (err?.message?.startsWith('401')) {
+    // eslint-disable-next-line no-console
+    console.warn('[docroom] Failed to update document', docName, err.message);
+  } else if (err?.message?.startsWith('403')) {
+    // eslint-disable-next-line no-console
+    console.log('[docroom] Failed to update document', docName, err.message);
+  } else {
+    // eslint-disable-next-line no-console
+    console.error('[docroom] Failed to update document', docName, err);
+  }
+  showError(ydoc, err);
+}
+
+async function closeFailedUpdatePeers(ydoc, closeConnFn) {
+  for (const con of Array.from(ydoc.conns.keys())) {
+    // eslint-disable-next-line no-await-in-loop
+    await closeConnFn(ydoc, con, true);
+  }
+}
+
 async function getHelixEtagBaseline(backend, docName, opts, initialResponse) {
   let response = initialResponse;
   try {
@@ -575,14 +823,11 @@ export const persistence = {
   put: async (ydoc, content) => {
     const backend = getBackend(ydoc.name, ydoc);
     const isHelix = isHelixDoc(ydoc.name, ydoc);
-    const mimeType = getDocType(ydoc.name) === 'json' ? 'application/json' : 'text/html';
-    const { body: putBody, size: bodySize, headers: bodyHeaders } = backend
-      .putReqData(content, mimeType);
-
-    const opts = { method: isHelix ? 'POST' : 'PUT', body: putBody };
+    const isJson = getDocType(ydoc.name) === 'json';
     const keys = Array.from(ydoc.conns.keys());
     const allReadOnly = keys.length > 0 && keys.every((con) => con.readOnly === true);
-    if (allReadOnly) {
+    const { closingAuth } = ydoc;
+    if (allReadOnly && closingAuth === undefined) {
       // eslint-disable-next-line no-console
       console.log('[docroom] All connections are read only, not storing');
       return { ok: true };
@@ -590,77 +835,50 @@ export const persistence = {
 
     const storedEtag = isHelix ? normalizeEtag(ydoc.etag) : null;
     if (isHelix && (!storedEtag || storedEtag === '*' || ydoc.etagUnverified)) {
+      clearClosingAuthIfCurrent(ydoc, closingAuth);
       throw new Error('Cannot save Helix document without a verified ETag; reload the document');
     }
     const headers = {
       'If-Match': isHelix ? storedEtag : '*',
       'X-DA-Initiator': 'collab',
-      ...bodyHeaders,
     };
-
-    const auth = keys
-      .filter((con) => con.readOnly !== true)
-      .map((con) => con.auth);
-
-    if (auth.length > 0) {
-      if (isHelix) {
-        // eslint-disable-next-line prefer-destructuring
-        headers.Authorization = auth[0];
-      } else {
-        headers.Authorization = [...new Set(auth)].join(',');
-      }
+    const { authorization, capturedClosingAuth } = resolvePutAuthorization(ydoc, isHelix);
+    if (authorization !== undefined) {
+      headers.Authorization = authorization;
     }
 
-    opts.headers = new Headers(headers);
-
-    if (bodySize <= EMPTY_DOC_SIZE) {
-      // eslint-disable-next-line no-console
-      console.warn('[docroom] Writing back an empty document', ydoc.name, bodySize);
-    }
-
-    if (isHelix) {
-      // Any HEAD overlapping a Helix write is too old to invalidate this session,
-      // even when the backend omits an ETag or returns the same one.
-      // eslint-disable-next-line no-param-reassign
-      ydoc.saveGeneration = (ydoc.saveGeneration ?? 0) + 1;
-      // eslint-disable-next-line no-param-reassign
-      ydoc.pendingPuts = (ydoc.pendingPuts ?? 0) + 1;
-    }
-    let response;
     try {
-      response = await backend.fetch(ydoc.name, opts);
-    } finally {
-      if (isHelix) {
-        // eslint-disable-next-line no-param-reassign
-        ydoc.pendingPuts -= 1;
-      }
-    }
-    const {
-      ok, status, statusText, body, headers: respHeaders,
-    } = response;
+      const { prepared, body } = await preparePutRequest(
+        ydoc,
+        backend,
+        content,
+        isHelix,
+        isJson,
+        authorization,
+      );
+      const { body: putBody, size: bodySize, headers: bodyHeaders } = body;
+      const opts = {
+        method: isHelix ? 'POST' : 'PUT',
+        body: putBody,
+        headers: new Headers({ ...headers, ...bodyHeaders, ...prepared.headers }),
+      };
 
-    if (ok && isHelix) {
-      const etag = respHeaders.get('etag');
-      // eslint-disable-next-line no-param-reassign
-      ydoc.etag = normalizeEtag(etag);
-      // eslint-disable-next-line no-param-reassign
-      ydoc.etagUnverified = !etag;
-      if (!etag) {
+      if (bodySize <= EMPTY_DOC_SIZE) {
         // eslint-disable-next-line no-console
-        console.warn('[docroom] Helix save response missing ETag; protected saves require a reload', ydoc.name);
+        console.warn('[docroom] Writing back an empty document', ydoc.name, bodySize);
       }
-    }
 
-    if (body) {
-      // tell CloudFlare to consider the request as completed
-      body.cancel();
+      beginHelixPut(ydoc, isHelix);
+      let response;
+      try {
+        response = await backend.fetch(ydoc.name, opts);
+      } finally {
+        endHelixPut(ydoc, isHelix);
+      }
+      return finalizePutResponse(ydoc, response, isHelix, authorization, prepared);
+    } finally {
+      clearClosingAuthIfCurrent(ydoc, capturedClosingAuth);
     }
-
-    return {
-      ok,
-      status,
-      statusText,
-    };
   },
 
   /**
@@ -793,7 +1011,10 @@ export const persistence = {
     }
     let closeAll = false;
     try {
-      const content = docType === 'json' ? doc2json(ydoc) : doc2aem(ydoc);
+      const serializedContent = docType === 'json' ? doc2json(ydoc) : doc2aem(ydoc);
+      const content = isHelix && docType !== 'json'
+        ? serializeImageAssetSrcs(serializedContent, ydoc)
+        : serializedContent;
 
       // Never overwrite real content with the deterministic empty stub when no
       // client edit produced it. Defends customer content against COR-31:
@@ -806,70 +1027,54 @@ export const persistence = {
       }
 
       if (current !== content) {
+        const postedImages = isHelix && docType !== 'json'
+          ? collectImageSrcs(content)
+          : undefined;
         // Only store the document if it was actually changed.
-        const { ok, status, statusText } = await persistence.put(ydoc, content);
+        const {
+          ok, status, statusText, etag, authorization, deliveryHost,
+        } = await persistence.put(ydoc, content);
 
         if (!ok) {
-          if (status === 412 && isHelix) {
-            const conflict = new Error('412 - Helix document changed externally; reloading the document');
-            // eslint-disable-next-line no-param-reassign
-            ydoc.lastSaveError = conflict;
-            // eslint-disable-next-line no-console
-            console.warn('[docroom] Helix version conflict', docName, conflict.message);
-            showError(ydoc, conflict);
-            await invalidateFromAdmin(docName, true);
+          const failure = await handleUpdatePutFailure(
+            ydoc,
+            { status, statusText },
+            docName,
+            isHelix,
+          );
+          if (failure.conflict) {
             return current;
           }
-          if (status === 412) {
-            // Document doesn't exist - clean up cached state
-            if (ydoc.storage) {
-              try {
-                await ydoc.storage.deleteAll();
-                // eslint-disable-next-line no-console
-                console.log('[docroom] Cleaned worker storage after 412 (document deleted)');
-              } catch (storageErr) {
-                // eslint-disable-next-line no-console
-                console.error('[docroom] Failed to clean storage', storageErr);
-              }
-            }
-          }
-          closeAll = (status === 401 || status === 403 || status === 412);
-          throw new Error(`${status} - ${statusText}`);
+          closeAll = failure.closeAll;
+          throw failure.error;
         }
+
+        const savedContent = isHelix && docType !== 'json' && etag
+          && needsMediaAdoption(postedImages, deliveryHost)
+          ? await adoptSavedMedia(
+            ydoc,
+            docName,
+            content,
+            etag,
+            authorization,
+            postedImages,
+            deliveryHost,
+          )
+          : content;
 
         // eslint-disable-next-line no-console
         console.log('[docroom] Saved to da-admin', docName, `${content.length}b`);
         // Record what we just PUT so that on DO restart we can tell whether
         // CF storage is ahead of da-admin (safe to use) vs. da-admin was
         // externally modified (must use da-admin).
-        await safePutLastsync(ydoc.storage, content, docName, 'after da-admin PUT');
-        return content;
+        await safePutLastsync(ydoc.storage, savedContent, docName, 'after da-admin PUT');
+        return savedContent;
       }
     } catch (err) {
-      if (isHelix) {
-        // eslint-disable-next-line no-param-reassign
-        ydoc.lastSaveError = err;
-      }
-      if (err?.message?.startsWith('401')) {
-        // eslint-disable-next-line no-console
-        console.warn('[docroom] Failed to update document', docName, err.message);
-      } else if (err?.message?.startsWith('403')) {
-        // eslint-disable-next-line no-console
-        console.log('[docroom] Failed to update document', docName, err.message);
-      } else {
-        // eslint-disable-next-line no-console
-        console.error('[docroom] Failed to update document', docName, err);
-      }
-      showError(ydoc, err);
+      logUpdateError(err, docName, isHelix, ydoc);
     }
     if (closeAll) {
-      // We had an unauthorized from da-admin - lets reset the connections.
-      // Pass skipSave=true so closeConn skips flushSave here; the outer
-      // save already handled (or failed to handle) persistence.
-      for (const con of Array.from(ydoc.conns.keys())) {
-        // eslint-disable-next-line no-await-in-loop
-        await persistence.closeConn(ydoc, con, true);
-      }
+      await closeFailedUpdatePeers(ydoc, persistence.closeConn);
     }
     return current;
   },
@@ -935,6 +1140,9 @@ export const persistence = {
         const lastSynced = storage.get ? await storage.get('lastsync') : undefined;
         if (lastSynced === current) {
           restored = true;
+          if (docType !== 'json' && typeof current === 'string') {
+            restoreImageAssetSrcs(ydoc, current);
+          }
           // eslint-disable-next-line no-console
           console.log('[docroom] Restored from worker persistence', docName, '(lastsync matches da-admin)');
         }
@@ -992,6 +1200,9 @@ export const persistence = {
                   });
                   // Restore from da-admin
                   aem2doc(current, ydoc);
+                  if (docType !== 'json') {
+                    restoreImageAssetSrcs(ydoc, current);
+                  }
                 }
               });
               if (isHelix) {
@@ -1089,7 +1300,8 @@ export const persistence = {
 
     const debouncedSave = debounce(saveToAdmin, 2000, { maxWait: 10000 });
     ydoc.on('update', (update, origin) => {
-      if (origin !== ERROR_ORIGIN || !isHelixDoc(docName, ydoc)) {
+      if ((origin !== ERROR_ORIGIN && origin !== MEDIA_ADOPT_ORIGIN)
+        || !isHelixDoc(docName, ydoc)) {
         debouncedSave(update, origin);
       }
     });
@@ -1220,6 +1432,11 @@ export const getYDoc = async (docname, conn, env, storage, timingData, ctx, gc =
 
   if (!doc.conns.get(conn)) {
     doc.conns.set(conn, new Set());
+    if (conn.readOnly !== true) {
+      // A new writable peer supersedes auth captured from a writer that already left.
+      // eslint-disable-next-line no-param-reassign
+      delete doc.closingAuth;
+    }
     const users = new Set([...doc.conns.keys()].map((c) => c.auth || 'none')).size;
     // eslint-disable-next-line no-console
     console.log('[docroom] Session start', docname, `connections: ${doc.conns.size}`, `users: ${users}`, `readOnly: ${!!conn.readOnly}`);
@@ -1420,6 +1637,10 @@ export const handleWebSocketMessage = async (conn, docName, env, storage, messag
     // update processed before initSession's own doc.conns registration runs, leaving
     // its clientID attributed to no conn and leaking it forever on close.
     doc.conns.set(conn, new Set());
+    if (conn.readOnly !== true) {
+      // eslint-disable-next-line no-param-reassign
+      delete doc.closingAuth;
+    }
   }
   if (doc?.promise) {
     await doc.promise;

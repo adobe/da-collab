@@ -27,6 +27,7 @@ import {
   readState, safePutLastsync, setupWSConnection, setYDoc,
   showError, storeState, toHelixPath, updateHandler, WSSharedDoc,
 } from '../src/shareddoc.js';
+import { clearThreeSConfigCache } from '../src/site-config.js';
 
 function isSubArray(full, sub) {
   if (sub.length === 0) {
@@ -1046,6 +1047,181 @@ describe('Collab Test Suite', () => {
     assert.deepStrictEqual(['flush'], flushCalled, 'flushSave must be called');
     assert.deepStrictEqual(['destroy'], destroyCalled, 'destroy must be called after flush');
     assert(!docs.has(mockDoc.name), 'Doc must be removed from global map');
+  });
+
+  it('closeConn preserves the last writable Helix authorization through its flush', async () => {
+    const previousFetch = globalThis.fetch;
+    const calls = [];
+    globalThis.fetch = async (url, opts) => {
+      calls.push({ url, opts });
+      return new Response(null, { status: 201, headers: { etag: '"saved"' } });
+    };
+    const docName = 'https://api.aem.live/o/sites/r/source/closing-auth.html';
+    const ydoc = new WSSharedDoc(docName);
+    ydoc.etag = '"old"';
+    const conn = {
+      auth: 'Bearer last-editor',
+      readOnly: false,
+      close() {},
+    };
+    ydoc.conns.set(conn, new Set());
+    ydoc.flushSave = () => persistence.put(
+      ydoc,
+      '<main><div><p>last close save with enough content to avoid the empty-stub warning</p></div></main>',
+    );
+
+    try {
+      await closeConn(ydoc, conn);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].opts.headers.get('Authorization'), 'Bearer last-editor');
+      assert.equal(ydoc.closingAuth, undefined);
+    } finally {
+      globalThis.fetch = previousFetch;
+      ydoc.destroy();
+    }
+  });
+
+  it('a closing writable peer saves over remaining read-only peers and clears closingAuth', async () => {
+    const savedFetch = globalThis.fetch;
+    const calls = [];
+    globalThis.fetch = async (url, opts) => {
+      calls.push({ url, opts });
+      return new Response(null, { status: 201, headers: { etag: '"saved"' } });
+    };
+    const docName = 'https://api.aem.live/o/sites/r/source/writer-plus-readonly.html';
+    const ydoc = new WSSharedDoc(docName);
+    ydoc.etag = '"old"';
+    const writable = {
+      auth: 'Bearer closed-writer',
+      readOnly: false,
+      close() {},
+    };
+    const readOnly = {
+      auth: 'Bearer read-only',
+      readOnly: true,
+      close() {},
+    };
+    ydoc.conns.set(writable, new Set());
+    ydoc.conns.set(readOnly, new Set());
+    const docs = setYDoc(docName, ydoc);
+    ydoc.flushSave = () => persistence.put(
+      ydoc,
+      '<main><div><p>content edited by the writer and enough to avoid the empty stub</p></div></main>',
+    );
+
+    try {
+      await closeConn(ydoc, writable);
+
+      assert.equal(calls.length, 1, 'the pending writer close save must persist');
+      assert.equal(calls[0].opts.headers.get('Authorization'), 'Bearer closed-writer');
+      assert.equal(ydoc.closingAuth, undefined);
+      assert.equal(ydoc.conns.size, 1, 'the read-only peer must remain connected');
+      assert(ydoc.conns.has(readOnly));
+
+      const laterSave = await persistence.put(ydoc, '<main><div><p>read-only retry</p></div></main>');
+      assert(laterSave.ok);
+      assert.equal(calls.length, 1, 'read-only peers must not reuse stale closingAuth');
+    } finally {
+      globalThis.fetch = savedFetch;
+      ydoc.conns.clear();
+      ydoc.destroy();
+      docs.delete(docName);
+    }
+  });
+
+  it('an overlapping old close flush cannot clobber newer writable closingAuth', async () => {
+    const savedFetch = globalThis.fetch;
+    let releaseOldSave;
+    let oldSaveStarted;
+    const oldSaveStartedPromise = new Promise((resolve) => {
+      oldSaveStarted = resolve;
+    });
+    globalThis.fetch = async (url, opts) => {
+      if (opts.method === 'POST') {
+        oldSaveStarted();
+        await new Promise((resolve) => {
+          releaseOldSave = resolve;
+        });
+        return new Response(null, { status: 201, headers: { etag: '"saved-old"' } });
+      }
+      return new Response(null, { status: 200, headers: { etag: '"old"' } });
+    };
+    const docName = 'https://api.aem.live/o/sites/r/source/overlapping-close-auth.html';
+    const ydoc = new WSSharedDoc(docName);
+    ydoc.etag = '"old"';
+    ydoc.promise = Promise.resolve();
+    const oldWriter = {
+      auth: 'Bearer old-writer',
+      readOnly: false,
+      close() {},
+    };
+    ydoc.conns.set(oldWriter, new Set());
+    const docs = setYDoc(docName, ydoc);
+    ydoc.flushSave = () => persistence.put(
+      ydoc,
+      '<main><div><p>old writer pending close save with enough content padding</p></div></main>',
+    );
+
+    const oldClose = closeConn(ydoc, oldWriter);
+    await oldSaveStartedPromise;
+
+    const oldClosingAuth = ydoc.closingAuth;
+    assert.equal(oldClosingAuth?.auth, 'Bearer old-writer');
+    assert(typeof oldClosingAuth?.owner === 'symbol');
+
+    const newWriter = {
+      auth: 'Bearer new-writer',
+      readOnly: false,
+      close() {},
+    };
+    await getYDoc(docName, newWriter, {}, {});
+    assert.equal(ydoc.closingAuth, undefined, 'new writable peer clears old closingAuth');
+
+    let releaseNewClose;
+    ydoc.flushSave = () => new Promise((resolve) => {
+      releaseNewClose = resolve;
+    });
+    const newClose = closeConn(ydoc, newWriter);
+    const newerClosingAuth = ydoc.closingAuth;
+    assert.equal(newerClosingAuth?.auth, 'Bearer new-writer');
+
+    releaseOldSave();
+    await oldClose;
+    assert.strictEqual(
+      ydoc.closingAuth,
+      newerClosingAuth,
+      'the old in-flight save must not remove newer closingAuth',
+    );
+
+    releaseNewClose();
+    await newClose;
+    assert.equal(ydoc.closingAuth, undefined);
+
+    globalThis.fetch = savedFetch;
+    ydoc.conns.clear();
+    ydoc.destroy();
+    docs.delete(docName);
+  });
+
+  it('getYDoc clears captured closingAuth when a new writable peer connects', async () => {
+    const docName = 'https://api.aem.live/o/sites/r/source/new-writable-peer.html';
+    const ydoc = new WSSharedDoc(docName);
+    ydoc.promise = Promise.resolve();
+    ydoc.closingAuth = { auth: 'Bearer stale-writer', owner: Symbol('closing') };
+    const readOnly = { auth: 'Bearer read-only', readOnly: true };
+    ydoc.conns.set(readOnly, new Set());
+    const docs = setYDoc(docName, ydoc);
+    const writable = { auth: 'Bearer new-writer', readOnly: false };
+
+    try {
+      await getYDoc(docName, writable, {}, {});
+      assert.equal(ydoc.closingAuth, undefined);
+      assert(ydoc.conns.has(writable));
+    } finally {
+      ydoc.conns.clear();
+      ydoc.destroy();
+      docs.delete(docName);
+    }
   });
 
   it('A failed last-connection flush still destroys the document and closes the socket', async () => {
@@ -3406,6 +3582,59 @@ describe('Collab Test Suite', () => {
     }
   });
 
+  it('persistence.put sends 3S source authorization only for the configured own delivery URL', async () => {
+    const savedFetch = globalThis.fetch;
+    const deliveryHost = 'delivery-project.adobeaemcloud.com';
+    const calls = [];
+    globalThis.fetch = async (url, opts) => {
+      calls.push({ url, opts });
+      if (url.endsWith('/config/editor/da.json')) {
+        return new Response(JSON.stringify({
+          data: [
+            { key: 'aem.repositoryType', value: '3S' },
+            { key: 'aem.repositoryId', value: deliveryHost },
+          ],
+        }), { status: 200 });
+      }
+      return new Response(null, { status: 201, headers: { etag: '"saved"' } });
+    };
+    try {
+      const conns = new Map([[{ auth: 'Bearer editor' }, new Set()]]);
+      const ydoc = {
+        name: 'https://api.aem.live/acme/sites/site/source/page.html',
+        etag: '"initial"',
+        conns,
+        daadmin: {},
+      };
+      const ownBody = `<main><div><p><img src="https://${deliveryHost}/adobe/assets/urn:asset?token=secret&amp;expiryTime=123"></p></div></main>`;
+      const own = await persistence.put(ydoc, ownBody);
+      assert(own.ok);
+      const ownPost = calls.find(({ opts }) => opts.method === 'POST');
+      assert.equal(
+        ownPost.opts.headers.get('x-content-source-authorization'),
+        'Bearer editor',
+      );
+      assert.equal(
+        ownPost.opts.headers.get('x-img-src-policy'),
+        `https://${deliveryHost}`,
+      );
+      assert(!ownPost.opts.body.includes('token='));
+      assert(ownPost.opts.body.includes('expiryTime=123'));
+
+      clearThreeSConfigCache();
+      calls.length = 0;
+      const externalBody = '<main><div><p><img src="https://delivery-other.adobeaemcloud.com/adobe/assets/urn:asset"></p></div></main>';
+      const external = await persistence.put(ydoc, externalBody);
+      assert(external.ok);
+      const externalPost = calls.find(({ opts }) => opts.method === 'POST');
+      assert.equal(externalPost.opts.headers.get('x-content-source-authorization'), null);
+      assert.equal(externalPost.opts.headers.get('x-img-src-policy'), null);
+    } finally {
+      clearThreeSConfigCache();
+      globalThis.fetch = savedFetch;
+    }
+  });
+
   it('persistence.put for a Helix doc with multiple connections uses only the first auth (no comma-join)', async () => {
     const savedFetch = globalThis.fetch;
     const calls = [];
@@ -4609,6 +4838,122 @@ describe('Collab Test Suite', () => {
       ydoc.destroy();
       docs.delete(ydoc.name);
     }
+
+    it('restores data-asset-src into live Yjs after loading backend HTML', async () => {
+      const { ydoc, conn } = makeDoc('restore-data-asset-src');
+      const previousFetch = globalThis.fetch;
+      globalThis.fetch = async (_url, opts) => {
+        assert.notEqual(opts.method, 'POST');
+        return new Response(
+          '<main><div><p><img src="./media_asset.webp" data-asset-src="asset&amp;report"></p></div></main>',
+          { status: 200, headers: { etag: '"old"' } },
+        );
+      };
+      try {
+        await persistence.bindState(ydoc.name, ydoc, conn, makeStorage());
+        let image;
+        const visit = (node) => {
+          node.toArray().forEach((child) => {
+            if (child instanceof Y.XmlElement && child.nodeName === 'image') {
+              image = child;
+            }
+            if (child instanceof Y.XmlElement || child instanceof Y.XmlFragment) {
+              visit(child);
+            }
+          });
+        };
+        visit(ydoc.getXmlFragment('prosemirror'));
+        assert(image);
+        assert.equal(image.getAttribute('dataAssetSrc'), 'asset&report');
+      } finally {
+        globalThis.fetch = previousFetch;
+      }
+    });
+
+    it('restores data-asset-src on a valid worker-storage snapshot without overwriting live values', async () => {
+      const current = '<main><div><p>'
+        + '<img src="./media_first.webp" data-asset-src="backend-first">'
+        + '<img src="./media_second.webp" data-asset-src="backend-second">'
+        + '</p></div></main>';
+      const snapshot = new Y.Doc();
+      aem2doc(
+        '<main><div><p>'
+        + '<img src="./media_first.webp">'
+        + '<img src="./media_second.webp">'
+        + '</p></div></main>',
+        snapshot,
+      );
+      const images = [];
+      const visit = (node) => {
+        node.toArray().forEach((child) => {
+          if (child instanceof Y.XmlElement && child.nodeName === 'image') {
+            images.push(child);
+          }
+          if (child instanceof Y.XmlElement || child instanceof Y.XmlFragment) {
+            visit(child);
+          }
+        });
+      };
+      visit(snapshot.getXmlFragment('prosemirror'));
+      images[1].setAttribute('dataAssetSrc', 'live-second');
+      const storage = makeStorage({
+        doc: 'https://api.aem.live/o/sites/r/source/restore-worker-data-asset-src.html',
+        docstore: Y.encodeStateAsUpdate(snapshot),
+        lastsync: current,
+      });
+      storage.put = async () => {};
+      const { ydoc, conn } = makeDoc('restore-worker-data-asset-src');
+      const previousFetch = globalThis.fetch;
+      globalThis.fetch = async () => new Response(
+        current,
+        { status: 200, headers: { etag: '"old"' } },
+      );
+      try {
+        await persistence.bindState(ydoc.name, ydoc, conn, storage);
+        const liveImages = [];
+        visit(ydoc.getXmlFragment('prosemirror'));
+        liveImages.length = 0;
+        const liveVisit = (node) => {
+          node.toArray().forEach((child) => {
+            if (child instanceof Y.XmlElement && child.nodeName === 'image') {
+              liveImages.push(child);
+            }
+            if (child instanceof Y.XmlElement || child instanceof Y.XmlFragment) {
+              liveVisit(child);
+            }
+          });
+        };
+        liveVisit(ydoc.getXmlFragment('prosemirror'));
+        assert.equal(liveImages[0].getAttribute('dataAssetSrc'), 'backend-first');
+        assert.equal(liveImages[1].getAttribute('dataAssetSrc'), 'live-second');
+      } finally {
+        snapshot.destroy();
+        globalThis.fetch = previousFetch;
+      }
+    });
+
+    it('a fresh Helix room with data-asset-src does not create a spurious save', async () => {
+      const { ydoc, conn } = makeDoc('fresh-data-asset-src-noop');
+      const previousFetch = globalThis.fetch;
+      const writes = [];
+      const backendHtml = '<main><div><p>'
+        + '<img src="./media_asset.webp" data-asset-src="asset&amp;report">'
+        + '</p></div></main>';
+      globalThis.fetch = async (_url, opts = {}) => {
+        if (opts.method === 'POST') {
+          writes.push(opts.body);
+          return new Response(null, { status: 201, headers: { etag: '"saved"' } });
+        }
+        return new Response(backendHtml, { status: 200, headers: { etag: '"old"' } });
+      };
+      try {
+        await persistence.bindState(ydoc.name, ydoc, conn, makeStorage());
+        await ydoc.flushSave();
+        assert.deepStrictEqual(writes, []);
+      } finally {
+        globalThis.fetch = previousFetch;
+      }
+    });
 
     it('a fresh Helix room does not save content that only differs in backend serialization', async () => {
       const { ydoc, conn } = makeDoc('fresh-noop-save');
