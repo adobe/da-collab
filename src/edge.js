@@ -200,6 +200,7 @@ export async function handleApiRequest(request, env) {
   let docName = request.url.substring(new URL(request.url).origin.length + 1)
     .replace('https:/admin.da.page', 'https://admin.da.page')
     .replace('https:/admin.da.live', 'https://admin.da.live')
+    .replace('https:/api.aem.live', 'https://api.aem.live')
     .replace('http:/localhost', 'http://localhost');
 
   if (docName.indexOf('?') > 0) {
