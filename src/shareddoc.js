@@ -614,8 +614,8 @@ export const persistence = {
 
     if (auth.length > 0) {
       if (isHelix) {
-        // eslint-disable-next-line prefer-destructuring
-        headers.Authorization = auth[0];
+        // Helix takes one token per save and records its user as the author.
+        headers.Authorization = ydoc.lastEditAuth ?? auth[0];
       } else {
         headers.Authorization = [...new Set(auth)].join(',');
       }
@@ -1310,6 +1310,7 @@ export const messageListener = async (conn, doc, message) => {
         encoding.writeVarUint(encoder, messageSync);
         const onChange = () => {
           doc.hasClientChanged = true;
+          doc.lastEditAuth = conn.auth;
         };
         doc.on('update', onChange);
         try {
