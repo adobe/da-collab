@@ -639,6 +639,13 @@ export const persistence = {
     let response;
     try {
       response = await backend.fetch(ydoc.name, opts);
+      // The last editor's token can have expired: save as another writer instead.
+      const fallback = auth.find((token) => token !== headers.Authorization);
+      if (isHelix && fallback && (response.status === 401 || response.status === 403)) {
+        response.body?.cancel();
+        opts.headers.set('Authorization', fallback);
+        response = await backend.fetch(ydoc.name, opts);
+      }
     } finally {
       if (isHelix) {
         // eslint-disable-next-line no-param-reassign
@@ -1308,9 +1315,12 @@ export const messageListener = async (conn, doc, message) => {
     switch (messageType) {
       case messageSync: {
         encoding.writeVarUint(encoder, messageSync);
-        const onChange = () => {
+        const onChange = (_update, _origin, _doc, transaction) => {
           doc.hasClientChanged = true;
-          doc.lastEditAuth = conn.auth;
+          // Editors clear a shown error by themselves; that isn't an edit.
+          if (!transaction.changed.has(doc.getMap('error'))) {
+            doc.lastEditAuth = conn.auth;
+          }
         };
         doc.on('update', onChange);
         try {
