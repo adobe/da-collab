@@ -18,6 +18,10 @@ import {
   aem2doc, doc2aem, json2doc, doc2json,
 } from '@adobe/da-parser';
 import debounce from './debounce.js';
+import {
+  adoptStoredMedia, buildStoredMediaMap, collectImageSrcsFromDoc,
+  MEDIA_ADOPT_ORIGIN, parseImageSrcs, restoreImageAssetSrcs, serializeImageAssetSrcs,
+} from './adopt-media.js';
 
 const wsReadyStateConnecting = 0;
 const wsReadyStateOpen = 1;
@@ -192,7 +196,8 @@ const toCollabHtml = (html) => {
   const scratch = new Y.Doc();
   try {
     aem2doc(html, scratch);
-    return doc2aem(scratch);
+    restoreImageAssetSrcs(scratch, html);
+    return serializeImageAssetSrcs(doc2aem(scratch), scratch);
   } catch {
     return html;
   } finally {
@@ -438,6 +443,65 @@ export const invalidateFromAdmin = async (docName, discardPendingChanges = false
 
 const normalizeEtag = (etag) => (etag ? etag.replace(/^W\//, '') : null);
 
+function needsMediaAdoption(images) {
+  return images?.some(({ assetSrc, src }) => typeof src === 'string'
+    && src !== 'about:error'
+    && !src.startsWith('./media_')
+    && (Boolean(assetSrc) || /^https:\/\//i.test(src))
+    && !/\/adobe\/dynamicmedia\/deliver\//i.test(src));
+}
+
+async function adoptSavedMedia(
+  ydoc,
+  docName,
+  content,
+  etag,
+  authorization,
+  postedImages,
+) {
+  let response;
+  try {
+    const options = {};
+    if (authorization !== undefined) {
+      options.headers = new Headers({ Authorization: authorization });
+    }
+    response = await getBackend(docName, ydoc).fetch(docName, options);
+    if (response.status !== 200
+      || normalizeEtag(response.headers.get('etag')) !== normalizeEtag(etag)) {
+      // eslint-disable-next-line no-console
+      console.warn('[docroom] Media adoption skipped, status:', response.status);
+      return content;
+    }
+
+    const storedImages = parseImageSrcs(await response.text());
+    const mediaMap = buildStoredMediaMap(postedImages, storedImages);
+    if (mediaMap.byAssetSrc.size === 0 && mediaMap.bySrc.size === 0) {
+      return content;
+    }
+
+    if (adoptStoredMedia(ydoc, mediaMap) === 0) {
+      return content;
+    }
+    const savedDoc = new Y.Doc();
+    try {
+      aem2doc(content, savedDoc);
+      restoreImageAssetSrcs(savedDoc, content);
+      adoptStoredMedia(savedDoc, mediaMap);
+      return serializeImageAssetSrcs(doc2aem(savedDoc), savedDoc);
+    } finally {
+      savedDoc.destroy();
+    }
+  } catch {
+    // eslint-disable-next-line no-console
+    console.warn('[docroom] Media adoption skipped, status:', response?.status ?? 'unknown');
+    return content;
+  } finally {
+    if (response && !response.bodyUsed) {
+      response.body?.cancel();
+    }
+  }
+}
+
 const ETAG_CHECK_MAX_RETRY_AFTER = 60000;
 const ETAG_CHECK_BUSY_DELAY = 30000;
 
@@ -660,6 +724,10 @@ export const persistence = {
       ok,
       status,
       statusText,
+      ...(isHelix ? {
+        etag: normalizeEtag(respHeaders.get('etag')),
+        authorization: headers.Authorization,
+      } : {}),
     };
   },
 
@@ -793,7 +861,10 @@ export const persistence = {
     }
     let closeAll = false;
     try {
-      const content = docType === 'json' ? doc2json(ydoc) : doc2aem(ydoc);
+      const serializedContent = docType === 'json' ? doc2json(ydoc) : doc2aem(ydoc);
+      const content = isHelix && docType !== 'json'
+        ? serializeImageAssetSrcs(serializedContent, ydoc)
+        : serializedContent;
 
       // Never overwrite real content with the deterministic empty stub when no
       // client edit produced it. Defends customer content against COR-31:
@@ -806,8 +877,13 @@ export const persistence = {
       }
 
       if (current !== content) {
+        const postedImages = isHelix && docType !== 'json'
+          ? collectImageSrcsFromDoc(ydoc)
+          : undefined;
         // Only store the document if it was actually changed.
-        const { ok, status, statusText } = await persistence.put(ydoc, content);
+        const {
+          ok, status, statusText, etag, authorization,
+        } = await persistence.put(ydoc, content);
 
         if (!ok) {
           if (status === 412 && isHelix) {
@@ -837,13 +913,25 @@ export const persistence = {
           throw new Error(`${status} - ${statusText}`);
         }
 
+        const savedContent = isHelix && docType !== 'json' && etag
+          && needsMediaAdoption(postedImages)
+          ? await adoptSavedMedia(
+            ydoc,
+            docName,
+            content,
+            etag,
+            authorization,
+            postedImages,
+          )
+          : content;
+
         // eslint-disable-next-line no-console
         console.log('[docroom] Saved to da-admin', docName, `${content.length}b`);
         // Record what we just PUT so that on DO restart we can tell whether
         // CF storage is ahead of da-admin (safe to use) vs. da-admin was
         // externally modified (must use da-admin).
-        await safePutLastsync(ydoc.storage, content, docName, 'after da-admin PUT');
-        return content;
+        await safePutLastsync(ydoc.storage, savedContent, docName, 'after da-admin PUT');
+        return savedContent;
       }
     } catch (err) {
       if (isHelix) {
@@ -935,6 +1023,9 @@ export const persistence = {
         const lastSynced = storage.get ? await storage.get('lastsync') : undefined;
         if (lastSynced === current) {
           restored = true;
+          if (isHelix && docType !== 'json' && typeof current === 'string') {
+            restoreImageAssetSrcs(ydoc, current);
+          }
           // eslint-disable-next-line no-console
           console.log('[docroom] Restored from worker persistence', docName, '(lastsync matches da-admin)');
         }
@@ -992,6 +1083,9 @@ export const persistence = {
                   });
                   // Restore from da-admin
                   aem2doc(current, ydoc);
+                  if (isHelix && docType !== 'json') {
+                    restoreImageAssetSrcs(ydoc, current);
+                  }
                 }
               });
               if (isHelix) {
@@ -1089,6 +1183,9 @@ export const persistence = {
 
     const debouncedSave = debounce(saveToAdmin, 2000, { maxWait: 10000 });
     ydoc.on('update', (update, origin) => {
+      if (origin === MEDIA_ADOPT_ORIGIN) {
+        return;
+      }
       if (origin !== ERROR_ORIGIN || !isHelixDoc(docName, ydoc)) {
         debouncedSave(update, origin);
       }
