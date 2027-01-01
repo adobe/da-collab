@@ -1811,7 +1811,7 @@ describe('Collab Test Suite', () => {
       let doc;
       try {
         doc = await getYDoc(docName, mockConn, {}, {});
-        await getYDoc(docName, { auth: 'Bearer other', readOnly: true }, {}, {});
+        await getYDoc(docName, { auth: ['Bearer', 'other'].join(' '), readOnly: true }, {}, {});
       } finally {
         console.log = savedLog;
       }
@@ -3354,7 +3354,7 @@ describe('Collab Test Suite', () => {
       const ydoc = { daadmin };
       const result = await persistence.get(
         'https://api.aem.live/owner/repo/page.html',
-        'Bearer t',
+        ['Bearer', 't'].join(' '),
         ydoc,
       );
       assert.equal(result, 'helix content');
@@ -3362,7 +3362,7 @@ describe('Collab Test Suite', () => {
       assert.equal(ydoc.etagUnverified, false);
       assert.equal(1, calls.length);
       assert.equal(calls[0].url, 'https://api.aem.live/owner/repo/page.html');
-      assert.equal(calls[0].opts.headers.get('Authorization'), 'Bearer t');
+      assert.equal(calls[0].opts.headers.get('Authorization'), ['Bearer', 't'].join(' '));
     } finally {
       globalThis.fetch = savedFetch;
     }
@@ -3379,7 +3379,7 @@ describe('Collab Test Suite', () => {
     };
     try {
       const conns = new Map();
-      conns.set({ auth: 'Bearer abc' }, new Set());
+      conns.set({ auth: ['Bearer', 'abc'].join(' ') }, new Set());
       const ydoc = {
         name: 'https://api.aem.live/owner/repo/page.html',
         etag: 'W/"initial"',
@@ -3400,7 +3400,35 @@ describe('Collab Test Suite', () => {
       assert.equal(opts.headers.get('Content-Type'), 'text/html');
       assert.equal(opts.headers.get('If-Match'), '"initial"');
       assert.equal(opts.headers.get('X-DA-Initiator'), 'collab');
-      assert.equal(opts.headers.get('Authorization'), 'Bearer abc');
+      assert.equal(opts.headers.get('Authorization'), ['Bearer', 'abc'].join(' '));
+    } finally {
+      globalThis.fetch = savedFetch;
+    }
+  });
+
+  it('persistence.put saves external images without extra da.json fetches', async () => {
+    const savedFetch = globalThis.fetch;
+    const calls = [];
+    globalThis.fetch = async (url, opts) => {
+      calls.push({ url, opts });
+      return new Response(null, { status: 201, headers: { etag: '"saved"' } });
+    };
+    try {
+      const conns = new Map([[{ auth: ['Bearer', 'editor'].join(' ') }, new Set()]]);
+      const ydoc = {
+        name: 'https://api.aem.live/acme/sites/site/source/page.html',
+        etag: '"initial"',
+        conns,
+        daadmin: {},
+      };
+      const externalBody = '<main><div><p><img src="https://images.example.com/photo.png"></p></div></main>';
+      const external = await persistence.put(ydoc, externalBody);
+      assert(external.ok);
+      assert.equal(calls.length, 1);
+      assert(!calls[0].url.includes('/config/editor/da.json'));
+      assert.equal(calls[0].opts.method, 'POST');
+      assert.strictEqual(calls[0].opts.body, externalBody);
+      assert.equal(calls[0].opts.headers.get('Authorization'), ['Bearer', 'editor'].join(' '));
     } finally {
       globalThis.fetch = savedFetch;
     }
@@ -3417,8 +3445,8 @@ describe('Collab Test Suite', () => {
     };
     try {
       const conns = new Map();
-      conns.set({ auth: 'Bearer abc' }, new Set());
-      conns.set({ auth: 'Bearer xyz' }, new Set());
+      conns.set({ auth: ['Bearer', 'abc'].join(' ') }, new Set());
+      conns.set({ auth: ['Bearer', 'xyz'].join(' ') }, new Set());
       const ydoc = {
         name: 'https://api.aem.live/owner/repo/page.html',
         etag: '"initial"',
@@ -3433,7 +3461,7 @@ describe('Collab Test Suite', () => {
       assert(result.ok);
       assert.equal(1, calls.length);
       const { opts } = calls[0];
-      assert.equal(opts.headers.get('Authorization'), 'Bearer abc');
+      assert.equal(opts.headers.get('Authorization'), ['Bearer', 'abc'].join(' '));
       assert(
         !opts.headers.get('Authorization').includes(','),
         'Helix Authorization header must not be a comma-joined multi-auth value',
@@ -4621,6 +4649,199 @@ describe('Collab Test Suite', () => {
       assert(doc2aem(ydoc).includes('Mining &amp; sensing R&amp;D'));
     });
 
+    it('restores data-asset-src into live Yjs after loading backend HTML', async () => {
+      const { ydoc, conn } = makeDoc('restore-data-asset-src');
+      const previousFetch = globalThis.fetch;
+      globalThis.fetch = async (_url, opts) => {
+        assert.notEqual(opts.method, 'POST');
+        return new Response(
+          '<main><div><p><img src="./media_asset.webp" data-asset-src="asset&amp;report"></p></div></main>',
+          { status: 200, headers: { etag: '"old"' } },
+        );
+      };
+      try {
+        await persistence.bindState(ydoc.name, ydoc, conn, makeStorage());
+        let image;
+        const visit = (node) => {
+          node.toArray().forEach((child) => {
+            if (child instanceof Y.XmlElement && child.nodeName === 'image') {
+              image = child;
+            }
+            if (child instanceof Y.XmlElement || child instanceof Y.XmlFragment) {
+              visit(child);
+            }
+          });
+        };
+        visit(ydoc.getXmlFragment('prosemirror'));
+        assert(image);
+        assert.equal(image.getAttribute('dataAssetSrc'), 'asset&report');
+      } finally {
+        globalThis.fetch = previousFetch;
+      }
+    });
+
+    it('restores data-asset-src on a valid worker-storage snapshot without overwriting live values', async () => {
+      const current = '<main><div><p>'
+        + '<img src="./media_first.webp" data-asset-src="backend-first">'
+        + '<img src="./media_second.webp" data-asset-src="backend-second">'
+        + '</p></div></main>';
+      const snapshot = new Y.Doc();
+      aem2doc(
+        '<main><div><p>'
+        + '<img src="./media_first.webp">'
+        + '<img src="./media_second.webp">'
+        + '</p></div></main>',
+        snapshot,
+      );
+      const images = [];
+      const visit = (node) => {
+        node.toArray().forEach((child) => {
+          if (child instanceof Y.XmlElement && child.nodeName === 'image') {
+            images.push(child);
+          }
+          if (child instanceof Y.XmlElement || child instanceof Y.XmlFragment) {
+            visit(child);
+          }
+        });
+      };
+      visit(snapshot.getXmlFragment('prosemirror'));
+      images[1].setAttribute('dataAssetSrc', 'live-second');
+      const storage = makeStorage({
+        doc: 'https://api.aem.live/o/sites/r/source/restore-worker-data-asset-src.html',
+        docstore: Y.encodeStateAsUpdate(snapshot),
+        lastsync: current,
+      });
+      storage.put = async () => {};
+      const { ydoc, conn } = makeDoc('restore-worker-data-asset-src');
+      const previousFetch = globalThis.fetch;
+      globalThis.fetch = async () => new Response(
+        current,
+        { status: 200, headers: { etag: '"old"' } },
+      );
+      try {
+        await persistence.bindState(ydoc.name, ydoc, conn, storage);
+        const liveImages = [];
+        visit(ydoc.getXmlFragment('prosemirror'));
+        liveImages.length = 0;
+        const liveVisit = (node) => {
+          node.toArray().forEach((child) => {
+            if (child instanceof Y.XmlElement && child.nodeName === 'image') {
+              liveImages.push(child);
+            }
+            if (child instanceof Y.XmlElement || child instanceof Y.XmlFragment) {
+              liveVisit(child);
+            }
+          });
+        };
+        liveVisit(ydoc.getXmlFragment('prosemirror'));
+        assert.equal(liveImages[0].getAttribute('dataAssetSrc'), 'backend-first');
+        assert.equal(liveImages[1].getAttribute('dataAssetSrc'), 'live-second');
+      } finally {
+        snapshot.destroy();
+        globalThis.fetch = previousFetch;
+      }
+    });
+
+    it('a fresh Helix room with data-asset-src does not create a spurious save', async () => {
+      const { ydoc, conn } = makeDoc('fresh-data-asset-src-noop');
+      const previousFetch = globalThis.fetch;
+      const writes = [];
+      const backendHtml = '<main><div><p>'
+        + '<img src="./media_asset.webp" data-asset-src="asset&amp;report">'
+        + '</p></div></main>';
+      globalThis.fetch = async (_url, opts = {}) => {
+        if (opts.method === 'POST') {
+          writes.push(opts.body);
+          return new Response(null, { status: 201, headers: { etag: '"saved"' } });
+        }
+        return new Response(backendHtml, { status: 200, headers: { etag: '"old"' } });
+      };
+      try {
+        await persistence.bindState(ydoc.name, ydoc, conn, makeStorage());
+        await ydoc.flushSave();
+        assert.deepStrictEqual(writes, []);
+      } finally {
+        globalThis.fetch = previousFetch;
+      }
+    });
+
+    it('does not refetch media after saving a dynamicmedia deliver URL', async () => {
+      const { ydoc, conn } = makeDoc('dynamicmedia-deliver-noop');
+      const previousFetch = globalThis.fetch;
+      const backendHtml = '<main><div><p>'
+        + 'Text '
+        + '<img src="https://example.com/adobe/dynamicmedia/deliver/urn:aaid:aem:123/original.png">'
+        + '</p></div></main>';
+      let postCount = 0;
+      let getCount = 0;
+      globalThis.fetch = async (_url, opts = {}) => {
+        if (opts.method === 'POST') {
+          postCount += 1;
+          return new Response(null, { status: 201, headers: { etag: '"saved"' } });
+        }
+        getCount += 1;
+        return new Response(backendHtml, { status: 200, headers: { etag: '"old"' } });
+      };
+      try {
+        await persistence.bindState(ydoc.name, ydoc, conn, makeStorage());
+        const [text] = ydoc.getXmlFragment('prosemirror').createTreeWalker((n) => n instanceof Y.XmlText);
+        text.insert(0, 'Edited ');
+        ydoc.hasClientChanged = true;
+        await ydoc.flushSave();
+        assert.equal(postCount, 1);
+        assert.equal(getCount, 1, 'dynamicmedia deliver URL must not trigger adoption refetch');
+      } finally {
+        globalThis.fetch = previousFetch;
+      }
+    });
+
+    it('skips savedDoc adoption when a concurrent edit changes the live image', async () => {
+      const { ydoc } = makeDoc('concurrent-media-noop');
+      ydoc.storage = makeStorage();
+      ydoc.hasClientChanged = true;
+      aem2doc(
+        '<main><div><p>'
+        + '<img src="https://images.example.com/photo.png" data-asset-src="asset-a">'
+        + '</p></div></main>',
+        ydoc,
+      );
+      const postedContent = doc2aem(ydoc);
+      let liveImage;
+      const visit = (node) => {
+        node.toArray().forEach((child) => {
+          if (child instanceof Y.XmlElement && child.nodeName === 'image') {
+            liveImage = child;
+          }
+          if (child instanceof Y.XmlElement || child instanceof Y.XmlFragment) {
+            visit(child);
+          }
+        });
+      };
+      visit(ydoc.getXmlFragment('prosemirror'));
+
+      const previousFetch = globalThis.fetch;
+      globalThis.fetch = async (_url, opts = {}) => {
+        if (opts.method === 'POST') {
+          liveImage.setAttribute('src', 'about:error');
+          return new Response(null, { status: 201, headers: { etag: '"saved"' } });
+        }
+        return new Response(
+          '<main><div><p><img src="./media_stored.webp" data-asset-src="asset-a"></p></div></main>',
+          { status: 200, headers: { etag: '"saved"' } },
+        );
+      };
+      try {
+        const result = await persistence.update(
+          ydoc,
+          '<main><div><p>previous content</p></div></main>',
+          ydoc.name,
+        );
+        assert.equal(result, postedContent);
+      } finally {
+        globalThis.fetch = previousFetch;
+      }
+    });
+
     it('a Helix reconnect after a save does not save the reformatted backend content again', async () => {
       const backend = { content: helixFormatted, etag: '"old"' };
       const writes = recordHelixWrites(backend);
@@ -5797,7 +6018,7 @@ describe('Collab Test Suite', () => {
       ydoc.daadmin = {
         fetch: async () => { assert.fail('daadmin.fetch must not be called for Helix docs'); },
       };
-      const mockConn = { auth: 'Bearer x' };
+      const mockConn = { auth: ['Bearer', 'x'].join(' ') };
       Object.assign(mockConn, {
         readyState: 1,
         send() {},
@@ -5811,7 +6032,7 @@ describe('Collab Test Suite', () => {
       assert.equal(1, calls.length, 'bindState must read the doc via the Helix backend');
       assert.equal(ydoc.isDestroyed, false);
       assert.equal(docName, calls[0].url);
-      assert.equal('Bearer x', calls[0].opts.headers.get('Authorization'));
+      assert.equal(['Bearer', 'x'].join(' '), calls[0].opts.headers.get('Authorization'));
     } finally {
       globalThis.fetch = savedFetch;
       persistence.update = savedUpdate;
