@@ -223,11 +223,37 @@ function getDocType(docName) {
  * @param {boolean} skipSave - skip flushing stale or re-entrant saves.
  * @param {object} [closeOptions] - optional WebSocket close code and reason.
  */
+const getConns = (doc) => (
+  typeof doc.conns?.keys === 'function' ? Array.from(doc.conns.keys()) : []
+);
+
+const hasWritablePeers = (doc) => getConns(doc).some((peer) => peer.readOnly !== true);
+
+const clearClosingAuth = (doc, captured) => {
+  if (captured !== undefined && doc.closingAuth === captured) {
+    delete doc.closingAuth;
+  }
+};
+
 export const closeConn = async (doc, conn, skipSave = false, closeOptions = undefined) => {
+  let capturedUsedClosingAuth;
   try {
     if (doc.conns.has(conn)) {
       const controlledIds = doc.conns.get(conn);
       doc.conns.delete(conn);
+      const writablePeersRemain = hasWritablePeers(doc);
+      if (skipSave) {
+        if (doc.closingAuth?.owner === conn) {
+          delete doc.closingAuth;
+        }
+      } else if (conn.readOnly !== true && conn.auth && !writablePeersRemain) {
+        // Keep the final writable connection's auth available to the close flush,
+        // even when read-only peers remain connected.
+        doc.closingAuth = { auth: conn.auth, owner: conn };
+        capturedUsedClosingAuth = doc.closingAuth;
+      } else if (writablePeersRemain) {
+        delete doc.closingAuth;
+      }
       try {
         awarenessProtocol.removeAwarenessStates(doc.awareness, Array.from(controlledIds), null);
         /* c8 ignore start */
@@ -237,16 +263,21 @@ export const closeConn = async (doc, conn, skipSave = false, closeOptions = unde
         /* c8 ignore end */
       }
 
-      if (doc.conns.size === 0) {
-        // External changes must discard pending edits. Re-entrant closes from
-        // persistence.update must also skip flushing to avoid awaiting their own save.
-        if (doc.flushSave && !skipSave && !doc.discardPendingChanges) {
-          try {
+      if (!writablePeersRemain) {
+        try {
+          // External changes must discard pending edits. Re-entrant closes from
+          // persistence.update must also skip flushing to avoid awaiting their own save.
+          // Read-only peers are allowed to remain while the final writer's close flush runs.
+          if (doc.flushSave && !skipSave && !doc.discardPendingChanges) {
             await doc.flushSave();
-          } catch (err) {
-            logError(err, '[docroom] Failed to flush on last connection close', doc.name, err);
           }
+        } catch (err) {
+          logError(err, '[docroom] Failed to flush on last writable connection close', doc.name, err);
+        } finally {
+          clearClosingAuth(doc, capturedUsedClosingAuth);
         }
+      }
+      if (doc.conns.size === 0) {
         const duration = conn.connectedAt ? Date.now() - conn.connectedAt : 0;
         // eslint-disable-next-line no-console
         console.log('[docroom] Last connection closed', doc.name, `duration: ${duration}ms`, `unsaved: ${!!doc.hasClientChanged}`);
@@ -582,14 +613,17 @@ export const persistence = {
     const opts = { method: isHelix ? 'POST' : 'PUT', body: putBody };
     const keys = Array.from(ydoc.conns.keys());
     const allReadOnly = keys.length > 0 && keys.every((con) => con.readOnly === true);
-    if (allReadOnly) {
+    const capturedClosingAuth = ydoc.closingAuth;
+    if (allReadOnly && capturedClosingAuth?.auth === undefined) {
       // eslint-disable-next-line no-console
       console.log('[docroom] All connections are read only, not storing');
+      clearClosingAuth(ydoc, capturedClosingAuth);
       return { ok: true };
     }
 
     const storedEtag = isHelix ? normalizeEtag(ydoc.etag) : null;
     if (isHelix && (!storedEtag || storedEtag === '*' || ydoc.etagUnverified)) {
+      clearClosingAuth(ydoc, capturedClosingAuth);
       throw new Error('Cannot save Helix document without a verified ETag; reload the document');
     }
     const headers = {
@@ -598,17 +632,22 @@ export const persistence = {
       ...bodyHeaders,
     };
 
-    const auth = keys
-      .filter((con) => con.readOnly !== true)
-      .map((con) => con.auth);
-
-    if (auth.length > 0) {
+    const writable = keys.filter((con) => con.readOnly !== true);
+    let authorization;
+    if (writable.length > 0) {
+      clearClosingAuth(ydoc, capturedClosingAuth);
+      const auth = writable.map((con) => con.auth).filter(Boolean);
       if (isHelix) {
         // eslint-disable-next-line prefer-destructuring
-        headers.Authorization = auth[0];
+        authorization = auth[0];
       } else {
-        headers.Authorization = [...new Set(auth)].join(',');
+        authorization = [...new Set(auth)].join(',');
       }
+    } else if (capturedClosingAuth?.auth) {
+      authorization = capturedClosingAuth.auth;
+    }
+    if (authorization !== undefined) {
+      headers.Authorization = authorization;
     }
 
     opts.headers = new Headers(headers);
@@ -634,6 +673,7 @@ export const persistence = {
         // eslint-disable-next-line no-param-reassign
         ydoc.pendingPuts -= 1;
       }
+      clearClosingAuth(ydoc, capturedClosingAuth);
     }
     const {
       ok, status, statusText, body, headers: respHeaders,
@@ -1055,6 +1095,7 @@ export const persistence = {
 
     let saving = false;
     let savingPromise = null;
+    let debouncedSave;
     const saveToAdmin = async () => {
       if (saving) {
         return;
@@ -1063,6 +1104,7 @@ export const persistence = {
         return;
       }
       saving = true;
+      let saveAgain = false;
       savingPromise = (async () => {
         try {
           if (isHelix) {
@@ -1073,21 +1115,28 @@ export const persistence = {
               return;
             }
           }
+          const clientChangeGeneration = ydoc.clientChangeGeneration ?? 0;
           saved = await persistence.update(ydoc, saved, docName);
           current = saved;
+          const changedDuringSave = (ydoc.clientChangeGeneration ?? 0) !== clientChangeGeneration;
+          saveAgain = changedDuringSave;
           if (!isHelixDoc(docName, ydoc) || !ydoc.lastSaveError) {
             // eslint-disable-next-line no-param-reassign
-            ydoc.hasClientChanged = false;
+            ydoc.hasClientChanged = changedDuringSave;
           }
         } finally {
           saving = false;
           savingPromise = null;
+          if (saveAgain && !ydoc.discardPendingChanges
+            && ydoc === docs.get(docName) && hasWritablePeers(ydoc)) {
+            debouncedSave();
+          }
         }
       })();
       await savingPromise;
     };
 
-    const debouncedSave = debounce(saveToAdmin, 2000, { maxWait: 10000 });
+    debouncedSave = debounce(saveToAdmin, 2000, { maxWait: 10000 });
     ydoc.on('update', (update, origin) => {
       if (origin !== ERROR_ORIGIN || !isHelixDoc(docName, ydoc)) {
         debouncedSave(update, origin);
@@ -1103,6 +1152,7 @@ export const persistence = {
         if (isHelixDoc(docName, ydoc) && ydoc.lastSaveError) {
           throw ydoc.lastSaveError;
         }
+        debouncedSave.cancel();
       }
       await saveToAdmin();
       if (isHelixDoc(docName, ydoc) && ydoc.lastSaveError) {
@@ -1159,6 +1209,7 @@ export class WSSharedDoc extends Y.Doc {
     // Flipped by messageListener whenever a sync message advances the state
     // vector. Gates the empty-stub PUT guard in persistence.update — see COR-31.
     this.hasClientChanged = false;
+    this.clientChangeGeneration = 0;
     this.awareness = new awarenessProtocol.Awareness(this);
     this.awareness.setLocalState(null);
 
@@ -1190,6 +1241,7 @@ export class WSSharedDoc extends Y.Doc {
   }
 
   destroy() {
+    delete this.closingAuth;
     this.cancelSave?.();
     clearInterval(this.etagCheckInterval);
     this.etagCheckAbortController?.abort();
@@ -1220,6 +1272,11 @@ export const getYDoc = async (docname, conn, env, storage, timingData, ctx, gc =
 
   if (!doc.conns.get(conn)) {
     doc.conns.set(conn, new Set());
+    if (conn.readOnly !== true) {
+      // A new writable peer supersedes auth captured from a writer that already left.
+      // eslint-disable-next-line no-param-reassign
+      delete doc.closingAuth;
+    }
     const users = new Set([...doc.conns.keys()].map((c) => c.auth || 'none')).size;
     // eslint-disable-next-line no-console
     console.log('[docroom] Session start', docname, `connections: ${doc.conns.size}`, `users: ${users}`, `readOnly: ${!!conn.readOnly}`);
@@ -1293,6 +1350,7 @@ export const messageListener = async (conn, doc, message) => {
         encoding.writeVarUint(encoder, messageSync);
         const onChange = () => {
           doc.hasClientChanged = true;
+          doc.clientChangeGeneration = (doc.clientChangeGeneration ?? 0) + 1;
         };
         doc.on('update', onChange);
         readSyncMessage(decoder, encoder, doc, conn.readOnly);
@@ -1420,6 +1478,10 @@ export const handleWebSocketMessage = async (conn, docName, env, storage, messag
     // update processed before initSession's own doc.conns registration runs, leaving
     // its clientID attributed to no conn and leaking it forever on close.
     doc.conns.set(conn, new Set());
+    if (conn.readOnly !== true) {
+      // eslint-disable-next-line no-param-reassign
+      delete doc.closingAuth;
+    }
   }
   if (doc?.promise) {
     await doc.promise;
