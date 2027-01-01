@@ -4014,6 +4014,58 @@ describe('Collab Test Suite', () => {
       assert.deepStrictEqual(saves, ['author']);
     });
 
+    async function edit(ydoc, conn) {
+      const client = new Y.Doc();
+      client.getMap('content').set('editor', conn.auth);
+      const encoder = encoding.createEncoder();
+      encoding.writeVarUint(encoder, 0); // messageSync
+      syncProtocol.writeUpdate(encoder, Y.encodeStateAsUpdate(client));
+      await messageListener(conn, ydoc, encoding.toUint8Array(encoder));
+    }
+
+    async function savedWith(ydoc) {
+      let authorization;
+      globalThis.fetch = async (url, opts) => {
+        authorization = opts.headers.get('Authorization');
+        return new Response(null, { headers: { etag: '"new"' } });
+      };
+      await persistence.put(ydoc, '<main><div><p>Edited</p></div></main>');
+      return authorization;
+    }
+
+    it('saves a Helix document with the token of the last editor', async () => {
+      const { ydoc, conn } = makeDoc('last-editor');
+      const second = makeConn('auth-b');
+      ydoc.conns.set(second, new Set());
+
+      await edit(ydoc, second);
+      assert.equal(await savedWith(ydoc), 'auth-b');
+
+      await edit(ydoc, conn);
+      assert.equal(await savedWith(ydoc), 'auth-a');
+    });
+
+    it('saves a Helix document with the token of the last editor who left before the save', async () => {
+      const { ydoc } = makeDoc('last-editor-left');
+      const second = makeConn('auth-b');
+      ydoc.conns.set(second, new Set());
+
+      await edit(ydoc, second);
+      await persistence.closeConn(ydoc, second);
+      assert.equal(await savedWith(ydoc), 'auth-b');
+    });
+
+    it('does not save a Helix document with the token of a viewer who sends edits', async () => {
+      const { ydoc, conn } = makeDoc('viewer-sends-edits');
+      const viewer = makeConn('viewer');
+      viewer.readOnly = true;
+      ydoc.conns.set(viewer, new Set());
+
+      await edit(ydoc, conn);
+      await edit(ydoc, viewer);
+      assert.equal(await savedWith(ydoc), 'auth-a');
+    });
+
     it('does not flush a Helix document when the last viewer leaves', async () => {
       const { ydoc, conn } = makeDoc('viewer-leaves');
       conn.readOnly = true;
