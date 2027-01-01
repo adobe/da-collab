@@ -3451,7 +3451,7 @@ describe('Collab Test Suite', () => {
     }
   });
 
-  it('persistence.put for a Helix doc with multiple connections uses only the first auth (no comma-join)', async () => {
+  it('persistence.put for a Helix doc without a client edit uses only the first auth (no comma-join)', async () => {
     const savedFetch = globalThis.fetch;
     const calls = [];
     globalThis.fetch = async (url, opts) => {
@@ -4064,6 +4064,49 @@ describe('Collab Test Suite', () => {
       await edit(ydoc, conn);
       await edit(ydoc, viewer);
       assert.equal(await savedWith(ydoc), 'auth-a');
+    });
+
+    for (const status of [401, 403]) {
+      it(`saves a Helix document with the token of another writer when the last editor gets a ${status}`, async () => {
+        const { ydoc, conn } = makeDoc(`last-editor-${status}`);
+        const second = makeConn('auth-b');
+        ydoc.conns.set(second, new Set());
+        await edit(ydoc, second);
+        const tokens = [];
+        globalThis.fetch = async (url, opts) => {
+          const token = opts.headers.get('Authorization');
+          tokens.push(token);
+          return token === 'auth-b'
+            ? new Response(null, { status })
+            : new Response(null, { headers: { etag: '"new"' } });
+        };
+
+        await persistence.update(ydoc, 'old content', ydoc.name);
+
+        assert.deepStrictEqual(tokens, ['auth-b', 'auth-a']);
+        assert.equal(conn.closed, false);
+        assert.equal(second.closed, false);
+      });
+    }
+
+    it('does not count clearing the error map as an edit of a Helix document', async () => {
+      const { ydoc, conn } = makeDoc('error-cleared');
+      const second = makeConn('auth-b');
+      ydoc.conns.set(second, new Set());
+      await edit(ydoc, second);
+      showError(ydoc, new Error('503 - Service Unavailable'));
+
+      const client = new Y.Doc();
+      Y.applyUpdate(client, Y.encodeStateAsUpdate(ydoc));
+      const before = Y.encodeStateVector(client);
+      client.getMap('error').clear();
+      const encoder = encoding.createEncoder();
+      encoding.writeVarUint(encoder, 0); // messageSync
+      syncProtocol.writeUpdate(encoder, Y.encodeStateAsUpdate(client, before));
+      await messageListener(conn, ydoc, encoding.toUint8Array(encoder));
+
+      assert.equal(ydoc.getMap('error').size, 0);
+      assert.equal(await savedWith(ydoc), 'auth-b');
     });
 
     it('does not flush a Helix document when the last viewer leaves', async () => {
