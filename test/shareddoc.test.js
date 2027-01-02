@@ -4014,12 +4014,14 @@ describe('Collab Test Suite', () => {
       assert.deepStrictEqual(saves, ['author']);
     });
 
-    async function edit(ydoc, conn) {
+    async function edit(ydoc, conn, change = (client) => client.getMap('content').set('editor', conn.auth)) {
       const client = new Y.Doc();
-      client.getMap('content').set('editor', conn.auth);
+      Y.applyUpdate(client, Y.encodeStateAsUpdate(ydoc));
+      const before = Y.encodeStateVector(client);
+      client.transact(() => change(client));
       const encoder = encoding.createEncoder();
       encoding.writeVarUint(encoder, 0); // messageSync
-      syncProtocol.writeUpdate(encoder, Y.encodeStateAsUpdate(client));
+      syncProtocol.writeUpdate(encoder, Y.encodeStateAsUpdate(client, before));
       await messageListener(conn, ydoc, encoding.toUint8Array(encoder));
     }
 
@@ -4085,7 +4087,7 @@ describe('Collab Test Suite', () => {
 
         assert.deepStrictEqual(tokens, ['auth-b', 'auth-a']);
         assert.equal(conn.closed, false);
-        assert.equal(second.closed, false);
+        assert.equal(second.closeCode, status === 401 ? 4401 : 4403);
       });
     }
 
@@ -4096,17 +4098,16 @@ describe('Collab Test Suite', () => {
       await edit(ydoc, second);
       showError(ydoc, new Error('503 - Service Unavailable'));
 
-      const client = new Y.Doc();
-      Y.applyUpdate(client, Y.encodeStateAsUpdate(ydoc));
-      const before = Y.encodeStateVector(client);
-      client.getMap('error').clear();
-      const encoder = encoding.createEncoder();
-      encoding.writeVarUint(encoder, 0); // messageSync
-      syncProtocol.writeUpdate(encoder, Y.encodeStateAsUpdate(client, before));
-      await messageListener(conn, ydoc, encoding.toUint8Array(encoder));
-
+      await edit(ydoc, conn, (client) => client.getMap('error').clear());
       assert.equal(ydoc.getMap('error').size, 0);
       assert.equal(await savedWith(ydoc), 'auth-b');
+
+      showError(ydoc, new Error('503 - Service Unavailable'));
+      await edit(ydoc, conn, (client) => {
+        client.getMap('error').clear();
+        client.getMap('content').set('editor', conn.auth);
+      });
+      assert.equal(await savedWith(ydoc), 'auth-a');
     });
 
     it('does not flush a Helix document when the last viewer leaves', async () => {
