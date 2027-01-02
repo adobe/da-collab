@@ -277,6 +277,21 @@ export const closeConn = async (doc, conn, skipSave = false, closeOptions = unde
   }
 };
 
+/**
+ * Close the connections whose token was rejected, so their clients reconnect with a fresh one.
+ * @param {WSSharedDoc} doc - the ydoc to close the connections for.
+ * @param {string} authorization - the rejected token.
+ * @param {number} status - the status the token was rejected with, 401 or 403.
+ */
+const closeRejected = async (doc, authorization, status) => {
+  const reason = status === 401 ? 'unauthorized' : 'forbidden';
+  const code = status === 401 ? 4401 : 4403;
+  const rejected = Array.from(doc.conns.keys())
+    .filter((con) => (con.auth || '') === authorization);
+  // Skip flushing with rejected credentials; keep stored pending edits.
+  await Promise.all(rejected.map((con) => closeConn(doc, con, true, { code, reason })));
+};
+
 const send = (doc, conn, m) => {
   try {
     if (conn.readyState !== wsReadyStateConnecting && conn.readyState !== wsReadyStateOpen) {
@@ -643,6 +658,7 @@ export const persistence = {
       const fallback = auth.find((token) => token !== headers.Authorization);
       if (isHelix && fallback && (response.status === 401 || response.status === 403)) {
         response.body?.cancel();
+        await closeRejected(ydoc, headers.Authorization, response.status);
         opts.headers.set('Authorization', fallback);
         response = await backend.fetch(ydoc.name, opts);
       }
@@ -735,15 +751,10 @@ export const persistence = {
             return;
           }
           if (res.status === 401 || res.status === 403) {
-            const reason = res.status === 401 ? 'unauthorized' : 'forbidden';
-            const code = res.status === 401 ? 4401 : 4403;
             // eslint-disable-next-line no-console
             console.warn('[docroom] Etag HEAD authorization failed; reconnecting affected clients', ydoc.name, res.status);
-            const rejected = Array.from(ydoc.conns.keys())
-              .filter((con) => (con.auth || '') === authorization);
-            // Skip flushing with rejected credentials; keep stored pending edits.
             // eslint-disable-next-line no-await-in-loop
-            await Promise.all(rejected.map((con) => closeConn(ydoc, con, true, { code, reason })));
+            await closeRejected(ydoc, authorization, res.status);
             res = undefined;
           } else {
             break;
@@ -1315,10 +1326,11 @@ export const messageListener = async (conn, doc, message) => {
     switch (messageType) {
       case messageSync: {
         encoding.writeVarUint(encoder, messageSync);
-        const onChange = (_update, _origin, _doc, transaction) => {
+        const errorMap = doc.getMap('error');
+        const onChange = (_update, _origin, _doc, { changed }) => {
           doc.hasClientChanged = true;
           // Editors clear a shown error by themselves; that isn't an edit.
-          if (!transaction.changed.has(doc.getMap('error'))) {
+          if ([...changed.keys()].some((type) => type !== errorMap)) {
             doc.lastEditAuth = conn.auth;
           }
         };
