@@ -277,21 +277,6 @@ export const closeConn = async (doc, conn, skipSave = false, closeOptions = unde
   }
 };
 
-/**
- * Close the connections whose token was rejected, so their clients reconnect with a fresh one.
- * @param {WSSharedDoc} doc - the ydoc to close the connections for.
- * @param {string} authorization - the rejected token.
- * @param {number} status - the status the token was rejected with, 401 or 403.
- */
-const closeRejected = async (doc, authorization, status) => {
-  const reason = status === 401 ? 'unauthorized' : 'forbidden';
-  const code = status === 401 ? 4401 : 4403;
-  const rejected = Array.from(doc.conns.keys())
-    .filter((con) => (con.auth || '') === authorization);
-  // Skip flushing with rejected credentials; keep stored pending edits.
-  await Promise.all(rejected.map((con) => closeConn(doc, con, true, { code, reason })));
-};
-
 const send = (doc, conn, m) => {
   try {
     if (conn.readyState !== wsReadyStateConnecting && conn.readyState !== wsReadyStateOpen) {
@@ -654,11 +639,17 @@ export const persistence = {
     let response;
     try {
       response = await backend.fetch(ydoc.name, opts);
-      // The last editor's token can have expired: save as another writer instead.
       const fallback = auth.find((token) => token !== headers.Authorization);
       if (isHelix && fallback && (response.status === 401 || response.status === 403)) {
+        // The last editor's token expired or lost write access: save as another writer, and let
+        // the editor reconnect. Keep the last connection, closing it drops the document mid-save.
         response.body?.cancel();
-        await closeRejected(ydoc, headers.Authorization, response.status);
+        for (const con of keys.filter((c) => c.auth === headers.Authorization)) {
+          if (ydoc.conns.size > 1) {
+            // eslint-disable-next-line no-await-in-loop
+            await persistence.closeConn(ydoc, con, true);
+          }
+        }
         opts.headers.set('Authorization', fallback);
         response = await backend.fetch(ydoc.name, opts);
       }
@@ -751,10 +742,15 @@ export const persistence = {
             return;
           }
           if (res.status === 401 || res.status === 403) {
+            const reason = res.status === 401 ? 'unauthorized' : 'forbidden';
+            const code = res.status === 401 ? 4401 : 4403;
             // eslint-disable-next-line no-console
             console.warn('[docroom] Etag HEAD authorization failed; reconnecting affected clients', ydoc.name, res.status);
+            const rejected = Array.from(ydoc.conns.keys())
+              .filter((con) => (con.auth || '') === authorization);
+            // Skip flushing with rejected credentials; keep stored pending edits.
             // eslint-disable-next-line no-await-in-loop
-            await closeRejected(ydoc, authorization, res.status);
+            await Promise.all(rejected.map((con) => closeConn(ydoc, con, true, { code, reason })));
             res = undefined;
           } else {
             break;
