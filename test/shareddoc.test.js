@@ -4017,11 +4017,10 @@ describe('Collab Test Suite', () => {
     async function edit(ydoc, conn, change = (client) => client.getMap('content').set('editor', conn.auth)) {
       const client = new Y.Doc();
       Y.applyUpdate(client, Y.encodeStateAsUpdate(ydoc));
-      const before = Y.encodeStateVector(client);
-      client.transact(() => change(client));
+      change(client);
       const encoder = encoding.createEncoder();
       encoding.writeVarUint(encoder, 0); // messageSync
-      syncProtocol.writeUpdate(encoder, Y.encodeStateAsUpdate(client, before));
+      syncProtocol.writeUpdate(encoder, Y.encodeStateAsUpdate(client));
       await messageListener(conn, ydoc, encoding.toUint8Array(encoder));
     }
 
@@ -4087,9 +4086,32 @@ describe('Collab Test Suite', () => {
 
         assert.deepStrictEqual(tokens, ['auth-b', 'auth-a']);
         assert.equal(conn.closed, false);
-        assert.equal(second.closeCode, status === 401 ? 4401 : 4403);
+        assert.equal(second.closed, true);
+        assert.equal(second.closeCode, undefined, 'the editor stops reconnecting on a 4403');
       });
     }
+
+    it('keeps the last connection of a Helix document open while it saves with another token', async () => {
+      const { ydoc, conn, docs } = makeDoc('last-editor-alone');
+      const second = makeConn('auth-b');
+      ydoc.conns.set(second, new Set());
+      await edit(ydoc, second);
+      const tokens = [];
+      globalThis.fetch = async (url, opts) => {
+        tokens.push(opts.headers.get('Authorization'));
+        if (tokens.length === 1) {
+          await persistence.closeConn(ydoc, conn);
+          return new Response(null, { status: 401 });
+        }
+        return new Response(null, { headers: { etag: '"new"' } });
+      };
+
+      await persistence.update(ydoc, 'old content', ydoc.name);
+
+      assert.deepStrictEqual(tokens, ['auth-b', 'auth-a']);
+      assert.equal(second.closed, false);
+      assert.strictEqual(docs.get(ydoc.name), ydoc);
+    });
 
     it('does not count clearing the error map as an edit of a Helix document', async () => {
       const { ydoc, conn } = makeDoc('error-cleared');
